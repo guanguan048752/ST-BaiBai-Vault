@@ -11,24 +11,26 @@ import { getContext } from '@/st/context';
 import { vaultSettings, markVaultBooted } from './settings';
 import {
   applyPackage, buildPackage, loadVault, nextEventId, parsePackage, removeCharacter, removeEvent,
-  removeItem, removeLocation, saveVault, setCursor, undoLastBatch, upsertCharacter, upsertEvent,
-  upsertItem, upsertLocation, vaultData, vaultMeta,
+  removeItem, removeLocation, resetVault, saveVault, setCursor, undoLastBatch, upsertCharacter,
+  removeKeyword, upsertEvent, upsertItem, upsertKeyword, upsertLocation, vaultData, vaultMeta,
 } from './store';
+import { countVaultHidden, showAllVaultHidden, syncVaultHidden } from './hide';
 import { cancelVaultSummary, runVaultSummary, vaultEngineState } from './engine';
 import { refreshVaultInjection } from './inject';
 import { invalidateVaultRecallCache, vaultRecallDebug } from './recall';
 import { VAULT_MEMORY_ROLES } from './types';
 import type { VaultArc, VaultCharacter, VaultEvent, VaultItem, VaultLocation, VaultRelation } from './types';
 
-const HOST_ID = 'bbs-vault-host';
-const TOP_BTN_ID = 'bbs-vault-topbar-button';
-const QR_BTN_ID = 'bbs-vault-qr-button';
-const MENU_ITEM_ID = 'bbs-vault-menu-item';
+const HOST_ID = 'bbv-host';
+const TOP_BTN_ID = 'bbv-topbar-button';
+const QR_BTN_ID = 'bbv-qr-button';
+const MENU_ITEM_ID = 'bbv-menu-item';
 
-type Tab = 'events' | 'characters' | 'relations' | 'arcs' | 'locations' | 'items' | 'settings' | 'debug';
+type Tab = 'events' | 'characters' | 'relations' | 'arcs' | 'locations' | 'items' | 'settings' | 'debug' | 'manage';
 const TABS: Array<[Tab, string]> = [
   ['events', '时间线'], ['characters', '人物'], ['relations', '关系网'], ['arcs', '弧光'],
   ['locations', '地点'], ['items', '重要物品'], ['settings', '设置'], ['debug', '召回'],
+  ['manage', '数据管理'],
 ];
 
 let tab: Tab = 'events';
@@ -128,12 +130,47 @@ function toolsHtml(): string {
     <label>截止到<input type="number" id="v-target" min="1" max="${chatLength()}" value="${Math.max(1, chatLength() - vaultSettings.batch.delayFloors)}" style="width:78px"></label>
     <button data-action="summarize-to" ${running ? 'disabled' : ''}>按截止楼总结</button>
     <button data-action="cancel" ${running ? '' : 'disabled'}>停止</button>
-    <button data-action="undo" ${vaultData.batches.length ? '' : 'disabled'}>回退最近一次</button>
-    <label>已总结到<input type="number" id="v-cursor" min="0" max="${chatLength()}" value="${vaultData.cursor}" style="width:78px"></label>
-    <button data-action="set-cursor">改游标</button>
-    <button data-action="export">导出记忆包</button>
-    <button data-action="import">导入记忆包</button>
-    <input type="file" id="v-file" accept="application/json,.json" style="display:none">
+    <span class="v-meta">游标、导入导出、隐藏、删档在「数据管理」页</span>
+  </div>`;
+}
+
+/** 不常用的操作集中放这里，避免顶部工具栏挡住下面各页的内容。 */
+function manageHtml(): string {
+  const hidden = countVaultHidden();
+  const u = vaultSettings.ui;
+  return `<div class="v-section"><h3>自动隐藏已总结的原文</h3>
+    <div class="v-meta">按「已总结到第几楼」计算边界：只隐藏已总结且不在最近可见窗口的楼，走 ST 原生 /hide，原文仍留在聊天文件里，回退游标或「全部显示」即可恢复。</div>
+    <div class="v-row" style="margin-top:9px">
+      <label><input type="checkbox" data-s="ui.hideSummarized" ${u.hideSummarized ? 'checked' : ''}> 自动隐藏已总结原文</label>
+      <label>最近保留可见楼数<input type="number" data-s="ui.keepVisible" min="0" max="999" value="${u.keepVisible}" style="width:78px"></label>
+      <button data-action="save-settings">保存隐藏设置</button>
+    </div>
+    <div class="v-row"><span class="v-meta">当前本扩展隐藏了 ${hidden} 楼 · 边界：第 ${Math.max(0, u.hideSummarized ? vaultData.cursor - u.keepVisible : 0)} 楼及以前</span></div>
+    <div class="v-actions">
+      <button data-action="hide-sync">立即同步隐藏状态</button>
+      <button data-action="hide-show-all">全部显示（解除本扩展的隐藏）</button>
+    </div>
+  </div>
+  <div class="v-section"><h3>游标与批次</h3>
+    <div class="v-row">
+      <label>已总结到第<input type="number" id="v-cursor" min="0" max="${chatLength()}" value="${vaultData.cursor}" style="width:78px"> 楼</label>
+      <button data-action="set-cursor">改游标</button>
+      <button data-action="undo" ${vaultData.batches.length ? '' : 'disabled'}>回退最近一次总结</button>
+    </div>
+    <div class="v-meta">游标不会自动跳到最新楼；改完会按新边界同步隐藏状态。批次记录 ${vaultData.batches.length} 条。</div>
+  </div>
+  <div class="v-section"><h3>导入 / 导出</h3>
+    <div class="v-actions">
+      <button data-action="export">导出记忆包</button>
+      <button data-action="import">导入记忆包</button>
+      <input type="file" id="v-file" accept="application/json,.json" style="display:none">
+    </div>
+    <div class="v-meta">导出包含游标、每张卡的来源楼层、人物、关系、地点、物品与回退批次；导入时可选使用包内游标或当前面板填写的游标。</div>
+  </div>
+  <div class="v-section"><h3>删档</h3>
+    <div class="v-meta">只清空当前聊天的事件卡记忆（chat_metadata 里的本扩展 key），不删聊天记录、不动原版柏宝书数据。建议先导出一份再删档，用来测试重新导入能否还原。</div>
+    <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-reset-unhide" checked> 删档时同时恢复被隐藏的原文</label></div>
+    <div class="v-actions"><button class="v-danger" data-action="reset">删档（清空本聊天记忆）</button></div>
   </div>`;
 }
 
@@ -158,9 +195,20 @@ function eventForm(e?: VaultEvent): string {
   </div>`;
 }
 
+/** 关键词在模型输出里是 keywords 一组，之前只进已有总结状态、没在 UI 露面，这里补上可增删改的展示。 */
+function keywordsHtml(): string {
+  const list = vaultData.keywords;
+  return `<div class="v-section"><h3>剧情标签 <span class="v-meta">模型每批可替换整组，也可手动增删改</span></h3>
+    <div class="v-row">${list.length ? list.map(k => `<span class="v-pill">${esc(k.text)} · ${esc(k.weight)} <button data-action="del-keyword" data-key="${attr(k.text)}" title="删除标签" style="padding:0 4px;border:none;background:transparent;color:inherit">×</button></span>`).join('') : '<span class="v-meta">暂无标签（模型还没输出，或已被删空）</span>'}</div>
+    <div class="v-row"><input id="v-keyword" placeholder="标签 2-5 字" style="width:140px">
+      <select id="v-keyword-weight"><option>核心</option><option>重要</option><option selected>一般</option></select>
+      <button data-action="add-keyword">新增 / 更新标签</button></div>
+  </div>`;
+}
+
 function eventsHtml(): string {
   const list = [...vaultData.events].reverse();
-  return `${editing?.kind === 'event' ? eventForm(vaultData.events.find(e => e.id === editing!.key)) : '<div class="v-row"><button class="v-primary" data-action="add-event">+ 新增事件卡</button></div>'}
+  return keywordsHtml() + `${editing?.kind === 'event' ? eventForm(vaultData.events.find(e => e.id === editing!.key)) : '<div class="v-row"><button class="v-primary" data-action="add-event">+ 新增事件卡</button></div>'}
     ${list.length ? list.map(e => `<div class="v-card">
       <h4>${e.timeLabel ? `【${esc(e.timeLabel)}】` : ''}${esc(e.title)} <span class="v-pill">${esc(e.memoryRole)}</span><span class="v-pill">#${e.sourceFloors[0]}${e.sourceFloors[0] !== e.sourceFloors[1] ? `-${e.sourceFloors[1]}` : ''}</span></h4>
       <div class="v-text">${esc(e.summary)}</div>
@@ -190,21 +238,22 @@ function charactersHtml(): string {
 
 function relationsHtml(): string {
   const editingRel = editing?.kind === 'relation' ? vaultData.relations.find(r => `${r.a}|${r.b}|${r.label}` === editing!.key) : undefined;
-  const form = editing?.kind === 'relation' ? `<div class="v-section"><h3>${editingRel ? '编辑关系' : '新增关系'}</h3><div class="v-grid">
-    ${(['a', 'b', 'label', 'trend', 'note'] as const).map(k => `<label class="v-field">${({ a: '人物甲', b: '人物乙', label: '关系称谓', trend: '趋势', note: '依据' })[k]}<input data-f="${k}" value="${attr(editingRel?.[k] ?? '')}"></label>`).join('')}</div>
-    <div class="v-actions"><button class="v-primary" data-action="save-relation" data-key="${attr(editing!.key)}">保存</button><button data-action="cancel-edit">取消</button></div></div>` : '<div class="v-row"><button class="v-primary" data-action="add-relation">+ 新增关系</button></div>';
-  return form + (vaultData.relations.length ? vaultData.relations.map(r => `<div class="v-card"><div class="v-text">${esc(r.a)} ↔ ${esc(r.b)}：${esc(r.label)}${r.trend ? `（${esc(r.trend)}）` : ''}${r.note ? `，${esc(r.note)}` : ''}</div>
-    <div class="v-actions"><button data-action="edit-relation" data-key="${attr(`${r.a}|${r.b}|${r.label}`)}">编辑</button><button class="v-danger" data-action="del-relation" data-key="${attr(`${r.a}|${r.b}|${r.label}`)}">删除</button></div></div>`).join('') : '<div class="v-empty">暂无关系。</div>');
+  const form = editing?.kind === 'relation' ? `<div class="v-section"><h3>${editingRel ? '编辑单向关系' : '新增单向关系'}</h3><div class="v-grid">
+    ${(['a', 'b', 'label', 'trend', 'attitude', 'note'] as const).map(k => `<label class="v-field">${({ a: '看法主体（a，谁在看待）', b: '被看待的人（b）', label: '关系称谓', trend: '态度档位（破裂/厌恶/反感/陌生/投缘/亲密/交融）', attitude: 'a 对 b 的具体看法与缘由', note: '剧情依据' })[k]}<input data-f="${k}" value="${attr(editingRel?.[k] ?? '')}"></label>`).join('')}</div>
+    <div class="v-actions"><button class="v-primary" data-action="save-relation" data-key="${attr(editing!.key)}">保存</button><button data-action="cancel-edit">取消</button></div></div>` : '<div class="v-row"><button class="v-primary" data-action="add-relation">+ 新增单向关系</button></div>';
+  return form + `<div class="v-meta" style="margin-bottom:9px">每条只代表 a 单方面对 b 的看法；「角色对主角」与「主角对角色」各一条，一个恨一个爱时分别写，不要合成笼统关系。旧版无向关系在导入时已自动拆成双向，可逐条修正。</div>` +
+    (vaultData.relations.length ? vaultData.relations.map(r => `<div class="v-card"><div class="v-text">${esc(r.a)} → ${esc(r.b)}：${esc(r.label)}${r.trend ? `（${esc(r.trend)}）` : ''}${r.attitude ? `，${esc(r.attitude)}` : ''}${r.note ? `；依据：${esc(r.note)}` : ''}${r.migrated ? ' <span class="v-pill">旧包拆分·待核对</span>' : ''}</div>
+    <div class="v-actions"><button data-action="edit-relation" data-key="${attr(`${r.a}|${r.b}|${r.label}`)}">编辑</button><button data-action="add-reverse" data-key="${attr(`${r.a}|${r.b}|${r.label}`)}">补一条反向</button><button class="v-danger" data-action="del-relation" data-key="${attr(`${r.a}|${r.b}|${r.label}`)}">删除</button></div></div>`).join('') : '<div class="v-empty">暂无关系。</div>');
 }
 
 function arcsHtml(): string {
   const editingArc = editing?.kind === 'arc' ? vaultData.arcs.find(a => a.name === editing!.key) : undefined;
   const form = editing?.kind === 'arc' ? `<div class="v-section"><h3>${editingArc ? '编辑弧光' : '新增弧光'}</h3><div class="v-grid">
-    <label class="v-field">名字<input data-f="name" value="${attr(editingArc?.name ?? '')}"></label>
+    <label class="v-field">名字（主角也可以填）<input data-f="name" value="${attr(editingArc?.name ?? '')}"></label>
     <label class="v-field">当前阶段<input data-f="trajectory" value="${attr(editingArc?.trajectory ?? '')}"></label>
     <label class="v-field">进度 0-100<input data-f="progress" type="number" value="${editingArc?.progress ?? 0}"></label>
     <label class="v-field">新增关键时刻<input data-f="newMoment" value=""></label></div>
-    <div class="v-actions"><button class="v-primary" data-action="save-arc" data-key="${attr(editing!.key)}">保存</button><button data-action="cancel-edit">取消</button></div></div>` : '<div class="v-row"><button class="v-primary" data-action="add-arc">+ 新增弧光</button></div>';
+    <div class="v-actions"><button class="v-primary" data-action="save-arc" data-key="${attr(editing!.key)}">保存</button><button data-action="cancel-edit">取消</button></div></div>` : '<div class="v-row"><button class="v-primary" data-action="add-arc">+ 新增弧光（含主角）</button><span class="v-meta">主角与配角都能记弧光</span></div>';
   return form + (vaultData.arcs.length ? vaultData.arcs.map(a => `<div class="v-card"><h4>${esc(a.name)} · ${esc(a.trajectory)}（${a.progress}）</h4>
     <div class="v-meta">${a.moments.map(m => esc(m.text)).join(' ｜ ') || '暂无时刻'}</div>
     <div class="v-actions"><button data-action="edit-arc" data-key="${attr(a.name)}">编辑</button><button class="v-danger" data-action="del-arc" data-key="${attr(a.name)}">删除</button></div></div>`).join('') : '<div class="v-empty">暂无弧光。</div>');
@@ -217,7 +266,7 @@ function worldForm(kind: 'location' | 'item'): string {
     : (editing?.kind === 'item' ? vaultData.items.find(i => i.name === editing!.key) : undefined);
   const fields: Array<[string, string, string]> = isLoc
     ? [['name', '地点名', ''], ['path', '层级路径（/分隔）', ''], ['desc', '描述', ''], ['note', '此地发生过什么', ''], ['floors', '出现楼层（逗号分隔）', '']]
-    : [['name', '物品名', ''], ['desc', '描述', ''], ['owner', '归属', ''], ['location', '位置', ''], ['status', '当前状态', ''], ['floors', '出现楼层（逗号分隔）', '']];
+    : [['name', '物品名', ''], ['desc', '描述', ''], ['significance', '剧情作用（为什么重要）', ''], ['owner', '归属', ''], ['location', '位置', ''], ['status', '当前状态', ''], ['floors', '出现楼层（逗号分隔）', '']];
   const c = cur as any;
   return `<div class="v-section"><h3>${cur ? '编辑' : '新增'}${isLoc ? '地点' : '物品'}</h3><div class="v-grid">${fields.map(([k, label]) =>
     `<label class="v-field">${label}<input data-f="${k}" value="${attr(k === 'floors' ? (c?.floors ?? []).join(',') : k === 'path' ? (c?.path ?? []).join('/') : (c?.[k] ?? ''))}"></label>`).join('')}</div>
@@ -231,7 +280,7 @@ function worldHtml(kind: 'location' | 'item'): string {
   return form + (list.length ? list.map(x => {
     const w = x as VaultLocation & VaultItem;
     return `<div class="v-card"><h4>${esc(w.name)} <span class="v-pill">#${esc(w.floors.join('、#')) || '未标楼层'}</span></h4>
-      <div class="v-text">${esc([w.path?.join('/'), w.desc, w.note, w.owner && `归属：${w.owner}`, w.location && `位置：${w.location}`, w.status && `状态：${w.status}`].filter(Boolean).join('；')) || '（无补充信息）'}</div>
+      <div class="v-text">${esc([w.path?.join('/'), w.desc, w.note, w.significance && `剧情作用：${w.significance}`, w.owner && `归属：${w.owner}`, w.location && `位置：${w.location}`, w.status && `状态：${w.status}`].filter(Boolean).join('；')) || '（无补充信息）'}</div>
       <div class="v-actions"><button data-action="edit-world" data-kind="${kind}" data-key="${attr(w.name)}">编辑</button><button class="v-danger" data-action="del-world" data-kind="${kind}" data-key="${attr(w.name)}">删除</button></div></div>`;
   }).join('') : `<div class="v-empty">暂无${isLoc ? '地点' : '物品'}记录。总结时会单独盘点这两本台账。</div>`);
 }
@@ -261,6 +310,7 @@ function settingsHtml(): string {
   <div class="v-section"><h3>记忆注入</h3>
     ${chk('injection.enabled', s.injection.enabled, '注入常态记忆')}
     ${chk('injection.includeCharacters', s.injection.includeCharacters, '人物名册')}
+    ${chk('injection.includeKeywords', s.injection.includeKeywords, '剧情标签')}
     ${chk('injection.includeRelations', s.injection.includeRelations, '关系网')}
     ${chk('injection.includeArcs', s.injection.includeArcs, '人物弧光')}
     ${chk('injection.includeWorld', s.injection.includeWorld, '地点与重要物品')}
@@ -324,20 +374,32 @@ function bodyHtml(): string {
     case 'items': return worldHtml('item');
     case 'settings': return settingsHtml();
     case 'debug': return debugHtml();
+    case 'manage': return manageHtml();
   }
 }
 
-/** 重绘整个面板（数据非响应式触发时手动调用；vue 的 reactive 变化由 bindVaultUI 里 watch 触发）。 */
+/**
+ * 重绘整个面板（数据非响应式触发时手动调用）。
+ * 整体重建 DOM 会让 .v-body 的 scrollTop 归零——这正是「保存设置后页面滚回顶部」的原因。
+ * 因此重绘前记下当前标签与滚动位置，同一标签重绘后原样恢复。
+ */
 export function renderVaultPanel(): void {
   const root = shadow();
   if (!root) return;
+  const oldBody = q<HTMLElement>(root, '.v-body');
+  const oldTab = oldBody?.dataset.tab ?? '';
+  const oldScroll = oldBody?.scrollTop ?? 0;
   root.innerHTML = `<style>${CSS}</style><div class="v-wrap" data-action="backdrop">
     <div class="v-panel" data-panel>
       ${headHtml()}${toolsHtml()}
       <div class="v-status">${esc(vaultEngineState.running ? vaultEngineState.status : (statusText || vaultEngineState.lastError || '就绪'))}</div>
       <div class="v-tabs">${TABS.map(([k, label]) => `<button data-action="tab" data-tab="${k}" class="${tab === k ? 'on' : ''}">${label}</button>`).join('')}</div>
-      <div class="v-body">${bodyHtml()}</div>
+      <div class="v-body" data-tab="${tab}">${bodyHtml()}</div>
     </div></div>`;
+  if (oldTab === tab) {
+    const body = q<HTMLElement>(root, '.v-body');
+    if (body) body.scrollTop = oldScroll;
+  }
   bindPanelEvents(root);
 }
 
@@ -362,7 +424,8 @@ function saveSettingsFrom(root: ShadowRoot): void {
       : key.endsWith('maxTokens') || key.endsWith('maxFloors') || key.endsWith('maxChars') || key.endsWith('delayFloors')
         || key.endsWith('retries') || key.endsWith('depth') || key.endsWith('maxRecentEvents') || key.endsWith('TopK')
         || key.endsWith('finalCount') || key.endsWith('budgetChars') || key.endsWith('recentWindow') || key.endsWith('minFloors')
-        || key.endsWith('denseThreshold') || key.endsWith('rerankThreshold') || key === 'request.temperature'
+        || key.endsWith('denseThreshold') || key.endsWith('rerankThreshold') || key.endsWith('keepVisible')
+        || key === 'request.temperature'
         ? num(el.value) : el.value;
     setSetting(key, value);
   });
@@ -370,6 +433,7 @@ function saveSettingsFrom(root: ShadowRoot): void {
   refreshVaultInjection();
   invalidateVaultRecallCache();
   syncVaultButtons();
+  void syncVaultHidden();
   renderVaultPanel();
 }
 
@@ -403,7 +467,12 @@ function saveEntry(root: ShadowRoot, action: string, key: string, kind?: string)
   } else if (action === 'save-relation') {
     const a = field(root, 'a'), b = field(root, 'b'), label = field(root, 'label');
     if (!a || !b || !label) return;
-    const rel: VaultRelation = { a, b, label, trend: field(root, 'trend') || undefined, note: field(root, 'note') || undefined };
+    const rel: VaultRelation = {
+      a, b, label,
+      trend: field(root, 'trend') || undefined,
+      attitude: field(root, 'attitude') || undefined,
+      note: field(root, 'note') || undefined,
+    };
     const list = vaultData.relations.filter(r => `${r.a}|${r.b}|${r.label}` !== key);
     vaultData.relations.splice(0, vaultData.relations.length, ...list, rel);
     saveVault(true);
@@ -432,7 +501,9 @@ function saveEntry(root: ShadowRoot, action: string, key: string, kind?: string)
       upsertLocation(l);
     } else {
       const it: VaultItem = {
-        name: field(root, 'name'), desc: field(root, 'desc') || undefined, owner: field(root, 'owner') || undefined,
+        name: field(root, 'name'), desc: field(root, 'desc') || undefined,
+        significance: field(root, 'significance') || undefined,
+        owner: field(root, 'owner') || undefined,
         location: field(root, 'location') || undefined, status: field(root, 'status') || undefined, floors,
         firstFloor: floors[0], lastFloor: floors[floors.length - 1],
       };
@@ -469,12 +540,53 @@ function bindPanelEvents(root: ShadowRoot): void {
         break;
       }
       case 'cancel': cancelVaultSummary(); statusText = '已请求停止'; renderVaultPanel(); break;
-      case 'undo': undoLastBatch(); statusText = `已回退，当前总结到第 ${vaultData.cursor} 楼`; refreshVaultInjection(); renderVaultPanel(); break;
+      case 'add-keyword': {
+        const text = q<HTMLInputElement>(root, '#v-keyword')?.value?.trim() ?? '';
+        const weight = q<HTMLSelectElement>(root, '#v-keyword-weight')?.value ?? '一般';
+        if (!text) { statusText = '标签不能为空'; renderVaultPanel(); break; }
+        upsertKeyword(text, weight);
+        statusText = `标签「${text}」已保存（共 ${vaultData.keywords.length} 个）`;
+        refreshVaultInjection(); renderVaultPanel();
+        break;
+      }
+      case 'del-keyword':
+        removeKeyword(key);
+        statusText = `已删除标签「${key}」`;
+        refreshVaultInjection(); renderVaultPanel();
+        break;
+      case 'undo':
+        undoLastBatch();
+        statusText = `已回退，当前总结到第 ${vaultData.cursor} 楼`;
+        invalidateVaultRecallCache(); refreshVaultInjection(); void syncVaultHidden(); renderVaultPanel();
+        break;
       case 'set-cursor': {
         const v = num(q<HTMLInputElement>(root, '#v-cursor')?.value, vaultData.cursor);
         setCursor(v);
         statusText = `已把「已总结到第几楼」改为 ${vaultData.cursor}（不会自动跳到最新楼）`;
-        invalidateVaultRecallCache(); refreshVaultInjection(); renderVaultPanel();
+        invalidateVaultRecallCache(); refreshVaultInjection(); void syncVaultHidden(); renderVaultPanel();
+        break;
+      }
+      case 'hide-sync': {
+        const r = await syncVaultHidden();
+        statusText = r.error ? `隐藏同步部分失败：${r.error}` : `隐藏同步完成：新隐藏 ${r.hidden} 楼、恢复 ${r.shown} 楼`;
+        renderVaultPanel();
+        break;
+      }
+      case 'hide-show-all': {
+        const r = await showAllVaultHidden();
+        statusText = r.error ? `恢复显示部分失败：${r.error}` : `已恢复 ${r.shown} 楼（若自动隐藏仍开启，下次同步会重新隐藏）`;
+        renderVaultPanel();
+        break;
+      }
+      case 'reset': {
+        if (!window.confirm('确定删档？将清空当前聊天的全部事件卡记忆（聊天记录不会被删除）。\n建议先导出一份记忆包以便重新导入验证。')) break;
+        const unhide = q<HTMLInputElement>(root, '#v-reset-unhide')?.checked !== false;
+        resetVault();
+        if (unhide) await showAllVaultHidden();
+        invalidateVaultRecallCache();
+        refreshVaultInjection();
+        statusText = `已删档：游标归 0、${vaultData.events.length} 张卡${unhide ? '，并已恢复被隐藏的原文' : ''}。现在可以重新导入记忆包验证还原。`;
+        renderVaultPanel();
         break;
       }
       case 'export': {
@@ -501,6 +613,15 @@ function bindPanelEvents(root: ShadowRoot): void {
       case 'cancel-edit': editing = null; renderVaultPanel(); break;
       case 'del-event': removeEvent(key); invalidateVaultRecallCache(); refreshVaultInjection(); renderVaultPanel(); break;
       case 'del-character': removeCharacter(key); renderVaultPanel(); break;
+      case 'add-reverse': {
+        const r = vaultData.relations.find(x => `${x.a}|${x.b}|${x.label}` === key);
+        if (r && !vaultData.relations.some(x => x.a === r.b && x.b === r.a && x.label === r.label)) {
+          vaultData.relations.push({ a: r.b, b: r.a, label: r.label, trend: undefined, attitude: undefined });
+          saveVault(true);
+          statusText = `已补上「${r.b} → ${r.a}」这条反向关系，请编辑填写态度`;
+        } else statusText = '反向关系已存在';
+        refreshVaultInjection(); renderVaultPanel(); break;
+      }
       case 'del-relation': {
         const list = vaultData.relations.filter(r => `${r.a}|${r.b}|${r.label}` !== key);
         vaultData.relations.splice(0, vaultData.relations.length, ...list);
@@ -529,6 +650,7 @@ function bindPanelEvents(root: ShadowRoot): void {
       applyPackage(res.data);
       invalidateVaultRecallCache();
       refreshVaultInjection();
+      void syncVaultHidden();
       statusText = `导入成功：已还原到第 ${res.summary?.cursor} 楼、${res.summary?.withSource} 条概要带来源楼层${res.summary?.fixed.length ? `；${res.summary.fixed.join('；')}` : ''}`;
       renderVaultPanel();
     } catch (e) {
@@ -572,7 +694,7 @@ function tryQr(): boolean {
   if (!form) return false;
   if (document.getElementById(QR_BTN_ID)) return true;
   let bar = Array.from(form.querySelectorAll('div')).find(d => d.id === 'qr--bar') as HTMLElement | undefined;
-  if (!bar) { bar = document.createElement('div'); bar.id = 'qr--bar'; bar.className = 'bbs-vault-qr-bar flex-container flexGap5'; form.prepend(bar); }
+  if (!bar) { bar = document.createElement('div'); bar.id = 'qr--bar'; bar.className = 'bbv-qr-bar flex-container flexGap5'; form.prepend(bar); }
   let holder = bar.querySelector('.qr--buttons') as HTMLElement | null;
   if (!holder) { holder = document.createElement('div'); holder.className = 'qr--buttons'; bar.appendChild(holder); }
   const btn = document.createElement('div');
@@ -631,16 +753,28 @@ export function bindVaultUI(): void {
       loadVault();
       closeVaultPanel();
       refreshVaultInjection();
+      // 切聊天后按新聊天的 cursor 重算隐藏边界（稍延迟，等 ST 完成聊天渲染）。
+      setTimeout(() => void syncVaultHidden(), 300);
     });
   }
+  void syncVaultHidden(); // 启动后把旧存档里「已总结但还露在外面」的原文收起来
   // 数据/引擎状态变化时重绘；面板未打开则跳过，避免无谓 DOM 操作。
   let rev = vaultMeta.rev;
   let lastState = '';
   setInterval(() => {
     const sig = `${vaultEngineState.running}|${vaultEngineState.status}|${vaultRecallDebug.status}`;
     const root = shadow();
-    // 正在编辑表单时不自动重绘，否则会冲掉用户还没提交的输入。
-    if ((vaultMeta.rev === rev && sig === lastState) || !root?.querySelector('[data-panel]') || root.querySelector('[data-f]')) return;
+    if (!root?.querySelector('[data-panel]')) return;
+    // 状态栏单独更新，不必整页重建。
+    const status = q<HTMLElement>(root, '.v-status');
+    const text = vaultEngineState.running ? vaultEngineState.status : (statusText || vaultEngineState.lastError || '就绪');
+    if (status && status.textContent !== text) status.textContent = text;
+    // 正在编辑表单、或停在设置/数据管理页时不整页重绘：会冲掉未提交的控件值。
+    if (root.querySelector('[data-f]') || tab === 'settings' || tab === 'manage') {
+      rev = vaultMeta.rev; lastState = sig;
+      return;
+    }
+    if (vaultMeta.rev === rev && sig === lastState) return;
     rev = vaultMeta.rev; lastState = sig;
     statusText = statusText || vaultEngineState.status;
     renderVaultPanel();

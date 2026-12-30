@@ -8,7 +8,8 @@
 import { getContext } from '@/st/context';
 import { reactive } from 'vue';
 import {
-  VAULT_KEY, VAULT_MAX_BATCHES, VAULT_PACKAGE_TYPE, VAULT_PACKAGE_VERSION, VAULT_VERSION,
+  VAULT_KEY, VAULT_MAX_BATCHES, VAULT_PACKAGE_LEGACY_VERSION, VAULT_PACKAGE_TYPE,
+  VAULT_PACKAGE_VERSION, VAULT_RELATIONS_VERSION, VAULT_VERSION,
   coreSnapshot, createEmptyVault, fromCore, floorMarker,
 } from './types';
 import type {
@@ -53,6 +54,7 @@ export function normalizeVaultData(raw: unknown, chatLength = Number.MAX_SAFE_IN
   const max = chatLength > 0 ? chatLength : Number.MAX_SAFE_INTEGER;
   out.cursor = Math.max(0, Math.min(int(o.cursor, 0), max));
   out.updatedAt = finite(o.updatedAt, 0);
+  out.relationsVersion = VAULT_RELATIONS_VERSION;
 
   const ids = new Set<string>();
   // 起始楼已超出当前聊天长度的概要不可能出自这份聊天，直接丢弃（parsePackage 会提示丢了几条），
@@ -100,10 +102,28 @@ export function normalizeVaultData(raw: unknown, chatLength = Number.MAX_SAFE_IN
     };
   }).filter(c => c.name);
 
-  out.relations = arr(o.relations).map((r): VaultRelation => {
+  // 旧版关系是「a ↔ b」一条无向边，无法表达「一个恨对方、一个爱对方」。
+  // 缺 relationsVersion 的数据（旧包 / 旧存档）自动拆成 a→b 与 b→a 两条有向边并打迁移标记。
+  const legacy = int(o.relationsVersion, 1) < VAULT_RELATIONS_VERSION;
+  const relSeen = new Set<string>();
+  out.relations = arr(o.relations).flatMap((r): VaultRelation[] => {
     const x = (r && typeof r === 'object' ? r : {}) as Record<string, any>;
-    return { a: str(x.a), b: str(x.b), label: str(x.label), trend: str(x.trend) || undefined, note: str(x.note) || undefined, floors: Array.isArray(x.floors) ? floors(x.floors, max) : undefined };
-  }).filter(r => r.a && r.b && r.label);
+    const base: VaultRelation = {
+      a: str(x.a), b: str(x.b), label: str(x.label),
+      trend: str(x.trend) || undefined, attitude: str(x.attitude) || undefined,
+      note: str(x.note) || undefined,
+      floors: Array.isArray(x.floors) ? floors(x.floors, max) : undefined,
+      ...(x.migrated === true ? { migrated: true } : {}),
+    };
+    if (!base.a || !base.b || !base.label) return [];
+    const pairs = legacy ? [base, { ...base, a: base.b, b: base.a, migrated: true }] : [base];
+    return pairs.filter(p => {
+      const k = `${p.a}|${p.b}|${p.label}`;
+      if (relSeen.has(k)) return false;
+      relSeen.add(k);
+      return true;
+    });
+  });
 
   out.arcs = arr(o.arcs).map((a): VaultArc => {
     const x = (a && typeof a === 'object' ? a : {}) as Record<string, any>;
@@ -126,7 +146,11 @@ export function normalizeVaultData(raw: unknown, chatLength = Number.MAX_SAFE_IN
   }).filter(l => l.name);
   out.items = arr(o.items).map((it): VaultItem => {
     const x = (it && typeof it === 'object' ? it : {}) as Record<string, any>;
-    return { name: str(x.name), desc: str(x.desc) || undefined, owner: str(x.owner) || undefined, location: str(x.location) || undefined, status: str(x.status) || undefined, ...world(x) };
+    return {
+      name: str(x.name), desc: str(x.desc) || undefined, significance: str(x.significance) || undefined,
+      owner: str(x.owner) || undefined, location: str(x.location) || undefined,
+      status: str(x.status) || undefined, ...world(x),
+    };
   }).filter(it => it.name);
   out.keywords = arr(o.keywords).map(k => ({ text: str((k as any)?.text), weight: str((k as any)?.weight, '一般') })).filter(k => k.text);
   out.batches = arr(o.batches).slice(-VAULT_MAX_BATCHES).map((b): VaultBatch => {
@@ -236,12 +260,18 @@ export function parsePackage(raw: unknown, chatLength: number, overrideCursor?: 
   const p = raw as Partial<VaultPackage> | null;
   if (!p || typeof p !== 'object') return { ok: false, error: '不是有效的 JSON 记忆包' };
   if (p.type !== VAULT_PACKAGE_TYPE) return { ok: false, error: `记忆包类型不匹配（期望 ${VAULT_PACKAGE_TYPE}）` };
-  if (p.version !== VAULT_PACKAGE_VERSION) return { ok: false, error: `记忆包版本不支持：${String(p.version)}` };
+  if (p.version !== VAULT_PACKAGE_VERSION && p.version !== VAULT_PACKAGE_LEGACY_VERSION) {
+    return { ok: false, error: `记忆包版本不支持：${String(p.version)}` };
+  }
   if (!p.data || typeof p.data !== 'object' || !Array.isArray(p.data.events)) return { ok: false, error: '记忆包缺少 data.events' };
 
   const fixed: string[] = [];
   const max = Math.max(0, Math.floor(chatLength));
   const data = normalizeVaultData(p.data, max);
+  if (p.version === VAULT_PACKAGE_LEGACY_VERSION || int((p.data as any)?.relationsVersion, 1) < VAULT_RELATIONS_VERSION) {
+    const n = data.relations.filter(r => r.migrated).length;
+    fixed.push(`旧版无向关系已拆成双向（新增 ${n} 条反向边），可到「关系网」页分别修正`);
+  }
   const dropped = (p.data.events as unknown[]).length - data.events.length;
   if (dropped > 0) fixed.push(`${dropped} 条概要的来源楼层超出当前聊天（${max} 楼），已丢弃`);
   const rawCursor = p.data.cursor;
@@ -274,6 +304,21 @@ export function parsePackage(raw: unknown, chatLength: number, overrideCursor?: 
 /** 把校验过的包写进当前聊天（覆盖现有 Vault 数据）。 */
 export function applyPackage(data: VaultData): void {
   mutateVault(d => { Object.assign(d, JSON.parse(JSON.stringify(data))); }, true);
+}
+
+/**
+ * 删档：清空**当前聊天**的事件卡记忆（不动聊天记录本身、不动原版柏宝书数据）。
+ * 直接从 chat_metadata 删除整个 key，避免留下空壳导致旧快照/批次被误恢复。
+ * 隐藏状态的恢复由 UI 层按需调用 hide.ts，两层职责分开。
+ */
+export function resetVault(): void {
+  const ctx = getContext();
+  if (ctx?.chatMetadata) {
+    delete (ctx.chatMetadata as Record<string, unknown>)[VAULT_KEY];
+    void ctx.saveMetadata?.();
+  }
+  Object.assign(vaultData, createEmptyVault());
+  vaultMeta.rev++;
 }
 
 /* ============ CRUD（面板用；不引入只能改不能增删的 agent） ============ */
@@ -331,6 +376,21 @@ export function upsertItem(it: VaultItem): void {
 }
 export function removeItem(name: string): void {
   mutateVault(d => { d.items = d.items.filter(it => it.name !== name); }, true);
+}
+
+/** 剧情标签的增删改（模型每批可能替换整组，面板也要能手动改）。 */
+export function upsertKeyword(text: string, weight = '一般'): void {
+  const name = text.trim();
+  if (!name) return;
+  mutateVault(d => {
+    const i = d.keywords.findIndex(k => k.text === name);
+    if (i >= 0) d.keywords[i] = { text: name, weight };
+    else d.keywords.push({ text: name, weight });
+    d.keywords = d.keywords.slice(0, 8);
+  }, true);
+}
+export function removeKeyword(text: string): void {
+  mutateVault(d => { d.keywords = d.keywords.filter(k => k.text !== text); }, true);
 }
 
 /** 切聊天生命周期：沿用柏宝书 bindChatLifecycle 的范式，先保存再重载。 */

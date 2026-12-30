@@ -1,6 +1,8 @@
-# 柏宝书 · 事件卡剧情总结（ST-BaiBai-Vault）
+# 事件卡剧情总结 · Vault（ST-BaiBai-Vault）
 
-一个 SillyTavern 记忆扩展：**用 [ST-BaiBai-Book](https://github.com/baibai-git/ST-BaiBai-Book) 的稳定底层，实现 [SillyTavern-MemoryVault](https://github.com/guanguan048752/SillyTavern-MemoryVault) 的事件卡总结思路**，并补上后者几个恼人的问题。
+一个**独立**的 SillyTavern 记忆插件：**沿用 [ST-BaiBai-Book](https://github.com/baibai-git/ST-BaiBai-Book) 的部分稳定底层工具，实现 [SillyTavern-MemoryVault](https://github.com/guanguan048752/SillyTavern-MemoryVault) 的事件卡总结思路**，并补上后者几个恼人的问题。
+
+它**可以与原版柏宝书同时安装**：不打包原版的逐楼摘要引擎、Vue 应用、公共 API、自动更新检查，全局标识与各类存储 key 全部独立（见「代码结构」）。本仓库也不跟随上游柏宝书更新。
 
 > 一句话：手动点一次，把一大段**去掉标签的完整聊天记录**丢给模型，让模型按固定格式产出若干张事件卡（时间线、概要、参与人、人物弧光、关系网、地点、重要物品），插件接住并存储，生成时再做多关卡向量召回。
 
@@ -17,8 +19,10 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 然后刷新页面。也可以手动把本仓库整个目录放到
 `SillyTavern/public/scripts/extensions/third-party/ST-BaiBai-Vault/`。
 
-仓库根目录带 `manifest.json` 与已构建好的 `dist/index.js`，装完即可用，无需自己编译。
+仓库根目录带 `manifest.json` 与已构建好的 `dist/index.js`（约 129 KB），装完即可用，无需自己编译。
 入口在**顶栏「剧情总结」按钮**（另有输入框上方快捷按钮、魔杖菜单项，三处可在设置里各自开关）。
+
+与原版柏宝书共存时，两个扩展是不同目录、不同 `generate_interceptor` 全局函数、不同 `setExtensionPrompt` 槽、不同 `chat_metadata` / `extension_settings` key、不同 IndexedDB 库，互不覆盖；原版照常更新即可。
 
 ---
 
@@ -29,16 +33,19 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 | 总结触发 | 手动，一次可总结很多楼 | 每轮自动总结 | **手动批量**（默认一次 100 楼 / 6 万字），也可「按截止楼总结」 |
 | 发给模型的内容 | 只有协议 + 已有总结 + 去标签完整聊天记录 | 还会拉世界书、角色卡、人设 | **只有协议 + 已有总结状态 + 完整切片**，不带世界书/角色卡/预设 |
 | 总结目标 | 事件卡：时间线、概要、参与人、人物信息、关系网、弧光 | 每楼一片叶子，一层摘要里塞十几类字段 | 事件卡全套 + **新增地点与重要物品**，逐批盘点、累计出现楼层 |
-| 召回 | 多关卡筛选，硅基流动免费模型 | 管线较短，依赖自建后端 | 门槛→查询构造→词法→向量→精排→实体扩散→因果相邻→预算去重，逐关可开关、可调试 |
-| 数据底层 | 导入导出会丢游标和概要来源楼层 | `chat_metadata` 真源、跨设备同步、生命周期完善 | 沿用柏宝书底层 |
+| 召回 | 多关卡筛选，硅基流动免费模型，另有 Qwen3-8B 逐楼生成 L0 记忆锚点 | 管线较短，依赖自建后端 | 门槛→查询构造→词法→向量→精排→实体扩散→因果相邻→预算去重，逐关可开关、可调试；**不做 L0 逐楼锚点**（原因见下文） |
+| 数据底层 | 导入导出会丢游标和概要来源楼层 | `chat_metadata` 真源、跨设备同步、生命周期完善 | 沿用同一套机制，但 key 独立；不含原版引擎与 UI |
 
 ### 具体修掉的问题
 
 - **导入导出能完整还原**：`cursor`（已总结到第几层楼）和每张卡的 `sourceFloors` / `sourceList` 都是一等字段随包往返；包里缺 `cursor` 时按事件最大来源楼层反推并提示，导入时可选包内值或自己填的值。**游标随时可在面板里手改**，不再默认「已总结到最新楼」。
 - **批次可回退**：每批带合并前快照，一键回退，游标与所有来源楼层一起还原；导入时越界事件会裁剪或丢弃并明确告知。
 - **不需要 agent**：面板对事件、人物、关系、弧光、地点、物品均支持**新增 / 编辑 / 删除**。
-- **入口显眼**：顶栏按钮默认开启。
-- **原引擎早退**：事件卡模式开启后，柏宝书的逐轮自动摘要、自动隐藏楼层、自动补摘全部不再运行（早退只在插件启动链跑过后生效，不影响原项目单测行为）。
+- **入口显眼**：顶栏按钮默认开启；顶部工具栏只留总结相关操作，游标、导入导出、隐藏设置、删档等不常用功能集中在「数据管理」页，不遮挡各页内容；保存设置不再让页面滚回顶部。
+- **独立插件，不打包原版引擎**：原版逐楼摘要、楼层隐藏、补摘、Vue 设置页、公共 API、更新检查整体移除，不会与原版柏宝书抢全局函数/注入槽/存储 key；本插件自己的设置、数据、缓存都是独立命名空间。
+- **关系网是有向的**：对齐 MemoryVault 里 `p="对X的看法"` 的 SPO 语义，每条边只描述 a 单方面对 b 的态度（七档刻度 + 具体看法），「角色对主角」「主角对角色」分别成边，可表达一个恨、一个爱的不对称关系；旧版无向关系在导入/加载时自动拆成双向并标注待核对，面板可「补一条反向」。
+- **重要物品宁缺毋滥**：只收信物、契约、证物、被争夺或转交、影响后续剧情一致性的关键物件，必须写 `significance`（为什么重要），普通背景道具不进台账。地点台账仍保持逐批宽松盘点。
+- **自动隐藏已总结原文**：按 `cursor - 最近保留可见楼数` 计算边界，走 ST 原生 `/hide` 并打私有标记，原文仍留在聊天文件里，回退游标/关开关/「全部显示」都能恢复；「数据管理」页可立即同步、一键全部显示、删档（清空本聊天记忆，可同时恢复原文）后重新导入验证还原。
 
 ---
 
@@ -47,33 +54,47 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 1. 打开顶栏「剧情总结」，在**设置**里确认总结用的 API：默认跟随主 API，也可填独立的 OpenAI 兼容端点 / 模型 / Key。
 2. 聊一段后点 **「总结未总结楼层」**，或先填截止楼再点 **「按截止楼总结」**。请求发出前会展示本次切片范围；请求中可取消，解析失败会重试并给出原因。
 3. 在**时间线**里查看事件卡，每张卡带来源楼层；人物 / 关系 / 弧光 / 地点 / 物品各页可增删改。
-4. 想开向量关：设置里填硅基流动 Key（留空则复用柏宝书设置页已填的 Key），打开 `useVector`。默认模型是免费的 `bge-m3` / `bge-reranker-v2-m3` / `Qwen3-8B`，**默认 `useVector=false`，零外部调用**；词法、门槛、扩散、预算等关不依赖向量。向量缓存放 IndexedDB。
+4. 想开向量关：设置里填硅基流动 Key（留空则**只读**兼容原版柏宝书设置页已填的 Key，不写回、不依赖它的源码），打开 `useVector`。默认模型是免费的 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`（不做 L0 锚点，见下文），**默认 `useVector=false`，零外部调用**；词法、门槛、扩散、预算等关不依赖向量。向量缓存放 IndexedDB。
 5. **导入 / 导出**：导出 JSON 包包含全部卡片、来源楼层、游标、批次；导入可选保留包内游标或自定义。
 6. 面板里有**召回调试**，能看到每关候选数、命中详情与最终记忆简报。
+7. 不常用操作都在**「数据管理」页**：自动隐藏开关与最近保留楼数、立即同步 / 全部显示、手动改游标、回退批次、导入导出、**删档**（只清本聊天的事件卡记忆，可勾选同时恢复隐藏原文）。想验证删档后重新导入会不会丢数据：先导出 → 删档 → 导入同一份包，状态栏会报告还原到的楼层与带来源楼层的概要条数。
 
-事件卡模式可在设置里关掉，关掉即回到原版逐楼摘要引擎。
+事件卡模式可在设置里关掉；关掉后本插件停止注入、召回与总结（不再拦截生成），原版柏宝书不受影响。
+
+另外补了两处：**剧情标签（keywords）** 现在会在时间线页顶部显示并可增删改，也进常态注入；**主角弧光** 与主角的人物档案、单向关系边都在提示词里明确要求，主角正式名由 `name1` 传入，不会只记配角。
+
+### 关于 MemoryVault 里的 Qwen/Qwen3-8B
+
+它是 **L0 记忆锚点提取**用的免费小模型，作用在**建库阶段**而不是每次召回时：对每一层楼单独发一次 Chat Completions，把原始正文改写成 60–180 字的场景卡（`scene`）、「谁对谁做了什么」的 `edges` 和 `where`，成功楼层不重复生成；后续向量化、词法索引、L1 证据选择、图扩散都吃这些锚点。配置页里的「锚点」「L0 并发数」「记忆锚点数」说的就是这一层。
+
+本仓库没有这一层，是刻意取舍：事件卡本身就是对一大段原文的语义浓缩，直接拿事件卡当向量文档即可；再逐楼跑一次 Qwen3-8B 会变成「每楼一次调用」，和「手动点一次总结一大段、省调用次数」的思路冲突。因此这里只用 `BAAI/bge-m3`（embedding）与 `BAAI/bge-reranker-v2-m3`（精排）两个免费模型，且默认 `useVector=false`，零外部调用；查询构造、词法 BM25、实体扩散、因果相邻、预算去重都是本地计算。代价是召回粒度到「事件卡」而不是「某层楼原话」，需要极细粒度原文回溯时不如原版。
 
 ---
 
 ## 代码结构
 
-底层仍是柏宝书原代码（102 个源文件），新逻辑集中在 `src/vault/`：
+**裁剪后的独立插件**：从原版 98 个源文件里只留下 24 个（含 2 个测试文件），删除 74 个原版源码、5 个未用的提示词文本、2 个针对原版引擎的断言脚本；`src/index.ts` 重写为纯 Vault 启动链。产物从 773 KB 降到 129 KB（gzip 49 KB），`dist/index.css` 也不再需要（面板样式在 shadow DOM 内自带）。
+
+保留的原版**底层工具**（不注册任何原版功能）：`api/client.ts`（OpenAI 兼容请求 / 主 API 代理）、`api/settings.ts`（渠道类型与向量模型解析）、`memory/json.ts`、`memory/timeTag.ts`（去思维链）、`memory/types.ts`、`memory/imageTag.ts`、`memory/vector/depth.ts`、`memory/vector/embed.ts`、`st/context.ts`、`st/toast.ts`、`globals.d.ts`。它们的 `hydrateSettings` / `persist` / 公共 API 注册都不会被调用。
+
+独立命名空间：`generate_interceptor = bbsVault_generateInterceptor`、`chat_metadata`/`extension_settings` = `baibai_book_vault`、注入槽 = `baibai_vault_memory` / `baibai_vault_recall`、IndexedDB = `baibai_vault_vectors`、隐藏标记 = `extra.vault_hidden`、DOM id 前缀 = `bbv-`。
+
+新逻辑集中在 `src/vault/`：
 
 | 文件 | 作用 |
 |---|---|
-| `types.ts` / `settings.ts` / `store.ts` | 事件卡、人物、关系、弧光、地点、物品、游标、批次的数据模型；`chat_metadata` 真源；导入导出与规范化 |
+| `types.ts` / `settings.ts` / `store.ts` | 事件卡、人物、有向关系、弧光、地点、重要物品、标签、游标、批次的数据模型；`chat_metadata` 真源；导入导出与规范化；删档 |
 | `slice.ts` | 去标签的完整聊天记录切片，按 `#N 【发言方】` 拼接 |
-| `prompt.ts` | 固定输出协议，强化地点 / 重要物品等世界信息 |
-| `parse.ts` | 严格校验与来源楼层规范化 |
+| `prompt.ts` | 固定输出协议，地点全量盘点 / 关键信物从严 / 有向关系 / 主角弧光 |
+| `parse.ts` | 严格校验与来源楼层规范化、物品与关系过滤 |
 | `engine.ts` | 手动批量总结、干净的 messages、重试 / 取消 / 回退 |
 | `recall.ts` | 多关卡召回 |
 | `inject.ts` | 记忆简报组装与 `setExtensionPrompt` |
-| `ui.ts` | 三个入口 + shadow DOM 面板（可增删改）、召回调试 |
-| `vault.test.ts` | 切片、来源楼层、导入导出还原、召回关卡、增删等测试 |
+| `ui.ts` | 三个入口 + shadow DOM 面板（可增删改）、时间线关键词、数据管理页、召回调试 |
+| `hide.ts` | 按 cursor 自动隐藏已总结原文（`/hide` `/unhide` + 私有标记）、全部显示 |
+| `vault.test.ts` / `vault-v2.test.ts` | 切片、来源楼层、导入导出还原、召回关卡、有向关系、物品收紧、隐藏规划、删档重新导入等测试 |
 
-对原项目的改动只有 `src/index.ts`（启动链与生成拦截器接线）和 `src/memory/engine.ts`（9 处早退）。
-
-验证：`vue-tsc --noEmit` 通过，`vite build` 通过，**265 个单测全通过**（原版 243 + 新增 22）。
+验证：`vue-tsc --noEmit` 通过，`vite build` 通过，**37 个单测 + 12 条向量深度断言全通过**（原版的 243 个单测随其源码一起裁掉，不再适用）。
 尚未在真实 SillyTavern 里做过端到端验证，首次使用建议先小范围「按截止楼总结」看请求与卡片格式，再开向量关。
 
 ---
@@ -82,7 +103,7 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm build          # 产出 dist/index.js + dist/index.css
+pnpm build          # 产出 dist/index.js（含 source map）
 pnpm test
 pnpm exec vue-tsc --noEmit
 ```
@@ -91,6 +112,6 @@ pnpm exec vue-tsc --noEmit
 
 ## 致谢
 
-- 底层来自 [baibai-git/ST-BaiBai-Book](https://github.com/baibai-git/ST-BaiBai-Book)（柏柏），其 `chat_metadata` 真源、扩展设置同步、生成拦截器与 UI 基建是本项目稳定性的来源。
+- 保留的底层工具来自 [baibai-git/ST-BaiBai-Book](https://github.com/baibai-git/ST-BaiBai-Book)（柏柏）：`chat_metadata` 真源、扩展设置同步、`getContext` 薄封装、OpenAI 兼容请求与文本清洗范式是本项目稳定性的来源。原版引擎、UI、公共 API、更新检查均已移除，本仓库不跟随上游更新。
 - 总结与召回思路来自 [guanguan048752/SillyTavern-MemoryVault](https://github.com/guanguan048752/SillyTavern-MemoryVault)。
 - 两个上游仓库均未附带 LICENSE 文件，本仓库沿用其原状，未擅自添加许可声明；如需商用或再分发，请先取得上游作者授权。

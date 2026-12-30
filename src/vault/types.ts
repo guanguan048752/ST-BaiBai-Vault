@@ -10,9 +10,13 @@
  */
 
 export const VAULT_KEY = 'baibai_book_vault';
-export const VAULT_VERSION = 1;
+export const VAULT_VERSION = 2;
 export const VAULT_PACKAGE_TYPE = 'BaiBaiBookVaultMemory';
-export const VAULT_PACKAGE_VERSION = 1;
+export const VAULT_PACKAGE_VERSION = 2;
+/** 兼容读取旧记忆包（无向关系、无 attitude/significance）。 */
+export const VAULT_PACKAGE_LEGACY_VERSION = 1;
+/** 关系网从「无向一条边」升级到「有向双边」的数据版本。 */
+export const VAULT_RELATIONS_VERSION = 2;
 
 /** 事件的「记忆用途」，沿用事件卡总结的分类口径。 */
 export const VAULT_MEMORY_ROLES = ['状态变化', '约定承诺', '信息揭示', '偏好习惯', '具体经历'] as const;
@@ -65,14 +69,29 @@ export interface VaultCharacter {
   updatedFloor?: number;
 }
 
-/** 关系网的一条边。 */
+/** 关系态度档位，沿用事件卡总结的七档刻度（只代表主体一方的态度）。 */
+export const VAULT_RELATION_TRENDS = ['破裂', '厌恶', '反感', '陌生', '投缘', '亲密', '交融'] as const;
+
+/**
+ * 关系网的一条**有向边**：a 是「持有这份看法的人」，b 是「被看待的人」。
+ * 对齐事件卡总结里 p="对X的看法" 的 SPO 语义：两人态度不同（一个恨、一个爱）时
+ * 必须存两条边，绝不能合成一句「关系复杂」的无向笼统描述。
+ */
 export interface VaultRelation {
+  /** 主体：谁对谁的看法中的「谁」 */
   a: string;
+  /** 对象：被看待的一方 */
   b: string;
+  /** 关系称谓或这份看法的简短概括 */
   label: string;
+  /** 七档态度刻度之一，只描述 a 对 b */
   trend?: string;
+  /** a 对 b 的具体看法与缘由 */
+  attitude?: string;
   note?: string;
   floors?: [number, number];
+  /** 由旧版无向关系自动迁移而来，供面板提示 */
+  migrated?: boolean;
 }
 
 /** 人物弧光：阶段 + 进度 + 推动变化的关键时刻。 */
@@ -99,10 +118,12 @@ export interface VaultLocation {
   lastFloor?: number;
 }
 
-/** 重要物品（世界信息）。 */
+/** 重要物品（世界信息）：只记对剧情推动或人物关系有影响的信物类，不记背景道具。 */
 export interface VaultItem {
   name: string;
   desc?: string;
+  /** 为什么重要：它推动了什么剧情、牵动谁与谁的关系 */
+  significance?: string;
   owner?: string;
   location?: string;
   /** 当前状态/变化 */
@@ -129,6 +150,8 @@ export type VaultCore = Omit<VaultData, 'batches'>;
 /** 聊天级真源。 */
 export interface VaultData {
   version: number;
+  /** 关系网结构版本：缺该字段（旧包）时由 normalizeVaultData 拆成有向双边 */
+  relationsVersion?: number;
   /** 已总结到第几楼（1-based，0 = 尚未总结任何楼） */
   cursor: number;
   events: VaultEvent[];
@@ -157,6 +180,7 @@ export const VAULT_MAX_BATCHES = 20;
 export function createEmptyVault(): VaultData {
   return {
     version: VAULT_VERSION,
+    relationsVersion: VAULT_RELATIONS_VERSION,
     cursor: 0,
     events: [],
     characters: [],

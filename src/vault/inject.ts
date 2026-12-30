@@ -35,9 +35,12 @@ export function buildVaultMemoryText(data: VaultData = vaultData): string {
       parts.push(`- ${c.name}${bits.length ? `：${bits.join('；')}` : ''}`);
     }
   }
+  if (cfg.includeKeywords && data.keywords.length) {
+    parts.push(`\n[剧情标签] ${data.keywords.map(k => `${k.text}（${k.weight}）`).join('、')}`);
+  }
   if (cfg.includeRelations && data.relations.length) {
-    parts.push('\n[关系网]');
-    for (const r of data.relations) parts.push(`- ${r.a} ↔ ${r.b}：${r.label}${r.trend ? `（${r.trend}）` : ''}${r.note ? `，${r.note}` : ''}`);
+    parts.push('\n[关系网（每行只代表 a 单方面对 b 的看法，勿据此推断反向态度）]');
+    for (const r of data.relations) parts.push(`- ${r.a} → ${r.b}：${r.label}${r.trend ? `（${r.trend}）` : ''}${r.attitude ? `，${r.attitude}` : ''}${r.note ? `；依据：${r.note}` : ''}`);
   }
   if (cfg.includeArcs && data.arcs.length) {
     parts.push('\n[人物弧光]');
@@ -49,9 +52,9 @@ export function buildVaultMemoryText(data: VaultData = vaultData): string {
       for (const l of data.locations) parts.push(`- ${l.path?.length ? l.path.join('/') : l.name}${l.desc ? `：${l.desc}` : ''}${l.note ? `；${l.note}` : ''}`);
     }
     if (data.items.length) {
-      parts.push('\n[重要物品]');
+      parts.push('\n[重要物品（影响剧情或人物关系的关键物件）]');
       for (const it of data.items) {
-        const bits = [it.desc, it.owner && `归属：${it.owner}`, it.location && `位置：${it.location}`, it.status && `状态：${it.status}`].filter(Boolean);
+        const bits = [it.desc, it.significance && `剧情作用：${it.significance}`, it.owner && `归属：${it.owner}`, it.location && `位置：${it.location}`, it.status && `状态：${it.status}`].filter(Boolean);
         parts.push(`- ${it.name}${bits.length ? `：${bits.join('；')}` : ''}`);
       }
     }

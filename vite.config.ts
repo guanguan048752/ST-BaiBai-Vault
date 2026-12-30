@@ -1,9 +1,7 @@
-import vue from '@vitejs/plugin-vue';
-import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 
-// 浏览器从 /scripts/extensions/third-party/ST-BaiBai-Book/dist/index.js 加载,
+// 浏览器从 /scripts/extensions/third-party/ST-BaiBai-Vault/dist/index.js 加载,
 // 想 import 宿主 ST 的模块时需要算出从 dist/ 回到 ST public/ 根的相对路径。
 // `@sillytavern/scripts/xxx` -> `../../../../../scripts/xxx.js`,并标为 external,
 // 这样 ST 自身的代码不会被打进我们的包里,运行时浏览器直接走相对路径。
@@ -19,18 +17,9 @@ const globals: Record<string, string> = {
   toastr: 'toastr',
 };
 
-const package_json = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8')) as {
-  version?: string;
-};
-const package_version = String(package_json.version ?? '');
-
+// 没有 .vue 组件，也不需要版本宏：插件面板是 shadow DOM 原生 DOM。
 export default defineConfig(({ mode }) => ({
-  define: {
-    __BBS_VERSION__: JSON.stringify(package_version),
-  },
-
   plugins: [
-    vue(),
     {
       name: 'sillytavern-resolver',
       enforce: 'pre',

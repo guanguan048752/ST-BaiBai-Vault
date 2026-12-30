@@ -122,6 +122,18 @@ function worldFloors(v: unknown, o: ParseOptions): number[] {
   return floorsIn(v, o, [o.startFloor, o.endFloor]);
 }
 
+/** 一批最多收几件重要物品：避免模型把「出现过的物品」整本抄进来。 */
+export const MAX_IMPORTANT_ITEMS = 6;
+
+/**
+ * 明显只是背景道具、且模型连一句「为什么重要」都没写的条目直接丢掉。
+ * 只在名称很短、完全由陈设类词构成时命中，避免误杀「黄铜钥匙」「旧雨伞」这类信物。
+ */
+const TRIVIAL_ITEM = /^[茶酒水木石纸油杯盏碗盘碟桌椅门窗灯烛瓶壶筷勺盆桶帘毯枕被]{1,6}(?:子|儿)?$/u;
+export function looksTrivialItem(name: string, desc?: string, significance?: string): boolean {
+  return !significance && !desc && TRIVIAL_ITEM.test(name.trim());
+}
+
 /** 解析整份模型输出。任何一条硬错误都抛错，由 engine 走重试，不落半份数据。 */
 export function parseVaultOutput(raw: string, o: ParseOptions): VaultParsed {
   const d = extractJsonObject<Record<string, any>>(raw);
@@ -190,11 +202,18 @@ export function parseVaultOutput(raw: string, o: ParseOptions): VaultParsed {
       updatedFloor: o.endFloor,
     });
   }
+  // 有向关系：一条边只描述 a 对 b 的看法；两人态度不同时模型应输出两条。
   for (const r of list(d.relationUpdates)) {
     const x = (r && typeof r === 'object' ? r : {}) as Record<string, any>;
-    const a = text(x.a), b = text(x.b), label = text(x.label);
-    if (!a || !b || !label) continue;
-    parsed.relations.push({ a, b, label, trend: text(x.trend) || undefined, note: text(x.note) || undefined, floors: [o.startFloor, o.endFloor] });
+    const a = text(x.a ?? x.from), b = text(x.b ?? x.to), label = text(x.label);
+    if (!a || !b || !label || a === b) continue;
+    parsed.relations.push({
+      a, b, label,
+      trend: text(x.trend) || undefined,
+      attitude: text(x.attitude ?? x.o) || undefined,
+      note: text(x.note) || undefined,
+      floors: [o.startFloor, o.endFloor],
+    });
   }
   for (const a of list(d.arcUpdates)) {
     const x = (a && typeof a === 'object' ? a : {}) as Record<string, any>;
@@ -216,13 +235,17 @@ export function parseVaultOutput(raw: string, o: ParseOptions): VaultParsed {
       floors, firstFloor: floors[0], lastFloor: floors[floors.length - 1],
     });
   }
+  // 重要物品：只收对剧情/关系有影响的信物类，宁缺毋滥，且每批有硬上限。
   for (const it of list(d.itemUpdates)) {
+    if (parsed.items.length >= MAX_IMPORTANT_ITEMS) break;
     const x = (it && typeof it === 'object' ? it : {}) as Record<string, any>;
     const name = text(x.name);
-    if (!name) continue;
+    const desc = text(x.desc) || undefined;
+    const significance = text(x.significance ?? x.reason) || undefined;
+    if (!name || looksTrivialItem(name, desc, significance)) continue;
     const floors = worldFloors(x.floors, o);
     parsed.items.push({
-      name, desc: text(x.desc) || undefined, owner: text(x.owner) || undefined,
+      name, desc, significance, owner: text(x.owner) || undefined,
       location: text(x.location) || undefined, status: text(x.status) || undefined,
       floors, firstFloor: floors[0], lastFloor: floors[floors.length - 1],
     });
@@ -251,11 +274,14 @@ export function mergeVaultParsed(data: VaultData, p: VaultParsed, endFloor: numb
   p.newCharacters.forEach(upsertCharacter);
   p.characterUpdates.forEach(upsertCharacter);
 
+  // 关系按「方向 + 称谓」去重：a→b 与 b→a 是两条独立边，不能被合并掉。
   for (const r of p.relations) {
-    const key = [r.a, r.b].sort().join('|');
-    const i = data.relations.findIndex(x => [x.a, x.b].sort().join('|') === key && x.label === r.label);
+    const i = data.relations.findIndex(x => x.a === r.a && x.b === r.b && x.label === r.label);
     if (i < 0) data.relations.push(r);
-    else data.relations[i] = { ...data.relations[i], ...r };
+    else {
+      const { migrated: _migrated, ...old } = data.relations[i];
+      data.relations[i] = { ...old, ...r };
+    }
   }
   for (const a of p.arcs) {
     const i = data.arcs.findIndex(x => x.name === a.name);

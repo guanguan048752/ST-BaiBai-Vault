@@ -17,6 +17,7 @@ import { mergeVaultParsed, nextEventNumber, parseVaultOutput, parsedStats, type 
 import { mutateVault, pushBatch, undoLastBatch, vaultData } from './store';
 import { refreshVaultInjection } from './inject';
 import { invalidateVaultRecallCache } from './recall';
+import { syncVaultHidden } from './hide';
 
 export const vaultEngineState = reactive({
   running: false,
@@ -135,6 +136,7 @@ export async function runVaultSummary(opts: RunVaultOptions = {}): Promise<Vault
       existingEventCount: vaultData.events.length,
       style: vaultSettings.prompts.style,
       extra: vaultSettings.prompts.extra,
+      protagonistName: ctx.name1,
       noPrefill,
     });
     // 先登记批次：pushBatch 取的是「合并前」快照，回退一次即可精确还原到点击之前。
@@ -172,6 +174,7 @@ export async function runVaultSummary(opts: RunVaultOptions = {}): Promise<Vault
 
     invalidateVaultRecallCache();
     refreshVaultInjection();
+    void syncVaultHidden(); // 已总结的旧原文按「保留最近 N 楼」自动隐藏，失败只记日志不影响总结
     vaultEngineState.lastRunAt = Date.now();
     vaultEngineState.lastStats = stats;
     status(`已保存至第 ${slice.endFloor} 楼：${stats}${slice.remaining ? `，还有 ${slice.remaining} 楼未装下` : ''}`, opts.onStatus);
@@ -194,6 +197,7 @@ export function undoVaultSummary(): boolean {
   if (ok) {
     invalidateVaultRecallCache();
     refreshVaultInjection();
+    void syncVaultHidden();
     status('已回退最近一次总结');
   } else toast('没有可回退的总结批次', 'warning');
   return ok;

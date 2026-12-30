@@ -4,7 +4,6 @@
  * 因此原引擎的设置页、hydrate 时序、迁移逻辑完全不受影响。
  */
 import { getContext } from '@/st/context';
-import { apiSettings } from '@/api/settings';
 import { reactive, watch } from 'vue';
 
 export const VAULT_SETTINGS_KEY = 'baibai_book_vault';
@@ -37,6 +36,7 @@ export interface VaultSettings {
     depth: number;
     maxRecentEvents: number;
     includeCharacters: boolean;
+    includeKeywords: boolean;
     includeRelations: boolean;
     includeArcs: boolean;
     includeWorld: boolean;
@@ -68,7 +68,15 @@ export interface VaultSettings {
   };
   /** 提示词可编辑：协议主体在 prompt.ts，这里允许覆盖写作风格与附加要求 */
   prompts: { style: string; extra: string };
-  ui: { showTopBar: boolean; showQuickReply: boolean; showMenu: boolean };
+  ui: {
+    showTopBar: boolean;
+    showQuickReply: boolean;
+    showMenu: boolean;
+    /** 自动隐藏「已总结且不在最近窗口」的原文（走 ST 原生 /hide，可随时恢复） */
+    hideSummarized: boolean;
+    /** 最近多少楼始终保留可见，不参与隐藏 */
+    keepVisible: number;
+  };
 }
 
 function defaults(): VaultSettings {
@@ -81,6 +89,7 @@ function defaults(): VaultSettings {
       depth: 2,
       maxRecentEvents: 12,
       includeCharacters: true,
+      includeKeywords: true,
       includeRelations: true,
       includeArcs: true,
       includeWorld: true,
@@ -104,7 +113,7 @@ function defaults(): VaultSettings {
       cache: true,
     },
     prompts: { style: '', extra: '' },
-    ui: { showTopBar: true, showQuickReply: false, showMenu: true },
+    ui: { showTopBar: true, showQuickReply: false, showMenu: true, hideSummarized: true, keepVisible: 6 },
   };
 }
 
@@ -136,6 +145,7 @@ function normalize(raw: unknown): VaultSettings {
       depth: Math.max(0, Math.floor(n(o.injection?.depth, d.injection.depth))),
       maxRecentEvents: Math.max(0, Math.floor(n(o.injection?.maxRecentEvents, d.injection.maxRecentEvents))),
       includeCharacters: b(o.injection?.includeCharacters, d.injection.includeCharacters),
+      includeKeywords: b(o.injection?.includeKeywords, d.injection.includeKeywords),
       includeRelations: b(o.injection?.includeRelations, d.injection.includeRelations),
       includeArcs: b(o.injection?.includeArcs, d.injection.includeArcs),
       includeWorld: b(o.injection?.includeWorld, d.injection.includeWorld),
@@ -180,6 +190,8 @@ function normalize(raw: unknown): VaultSettings {
       showTopBar: b(o.ui?.showTopBar, d.ui.showTopBar),
       showQuickReply: b(o.ui?.showQuickReply, d.ui.showQuickReply),
       showMenu: b(o.ui?.showMenu, d.ui.showMenu),
+      hideSummarized: b(o.ui?.hideSummarized, d.ui.hideSummarized),
+      keepVisible: Math.max(0, Math.floor(n(o.ui?.keepVisible, d.ui.keepVisible))),
     },
   };
 }
@@ -203,10 +215,14 @@ export function hydrateVaultSettings(): void {
   );
 }
 
-/** 向量 key 留空时复用柏宝书设置页已填的硅基流动 key，省得用户填两遍。 */
+/**
+ * 向量 key 留空时，只读一次原版柏宝书设置里已填的硅基流动 key（兼容老用户，不依赖其源码、
+ * 也不写它的设置）。原版不存在时就是空串，两个插件完全独立。
+ */
 export function effectiveEndpoint(role: 'embedding' | 'rerank'): VaultEndpoint & { retries: number } {
   const ep = vaultSettings.recall[role];
-  const fallbackKey = apiSettings.vector.embedding.key || '';
+  const bbs = getContext()?.extensionSettings?.baibai_book as Record<string, any> | undefined;
+  const fallbackKey = typeof bbs?.vector?.embedding?.key === 'string' ? bbs.vector.embedding.key : '';
   return { ...ep, key: ep.key || fallbackKey, retries: 1 };
 }
 
