@@ -8,12 +8,12 @@
 import { getContext } from '@/st/context';
 import { reactive } from 'vue';
 import {
-  VAULT_KEY, VAULT_MAX_BATCHES, VAULT_PACKAGE_LEGACY_VERSION, VAULT_PACKAGE_TYPE,
-  VAULT_PACKAGE_VERSION, VAULT_RELATIONS_VERSION, VAULT_VERSION,
+  VAULT_KEY, VAULT_MAX_BATCHES, VAULT_PACKAGE_LEGACY_VERSION, VAULT_PACKAGE_MIN_VERSION,
+  VAULT_PACKAGE_TYPE, VAULT_PACKAGE_VERSION, VAULT_RELATIONS_VERSION, VAULT_VERSION,
   coreSnapshot, createEmptyVault, fromCore, floorMarker,
 } from './types';
 import type {
-  VaultArc, VaultBatch, VaultCharacter, VaultCore, VaultData, VaultEvent,
+  VaultAnchor, VaultArc, VaultBatch, VaultCharacter, VaultCore, VaultData, VaultEvent,
   VaultItem, VaultLocation, VaultPackage, VaultRelation,
 } from './types';
 
@@ -230,14 +230,33 @@ export function undoLastBatch(): boolean {
 
 /* ============ 导入导出 ============ */
 
-/** 生成记忆包（纯函数，便于测试）。cursor、每条的来源楼层、批次快照全部带走。 */
-export function buildPackage(data: VaultData, chat: { id?: string; characterName?: string; length: number }): VaultPackage {
+/** 校验记忆包里可选的 L0 锚点（导入时再写回私有 IndexedDB）。 */
+export function normalizeAnchors(raw: unknown, max: number): VaultAnchor[] {
+  return arr(raw).map((a): VaultAnchor => {
+    const x = (a && typeof a === 'object' ? a : {}) as Record<string, any>;
+    const floor = int(x.floor, 0);
+    const edges = arr(x.edges).map(e => ({
+      s: str((e as any)?.s), t: str((e as any)?.t), r: str((e as any)?.r),
+    })).filter(e => e.s && e.t && e.r).slice(0, 3);
+    return {
+      id: str(x.id, `atom-${floor}-0`), floor,
+      scene: str(x.scene), edges, where: str(x.where),
+      quality: finite(x.quality, 0),
+    };
+  }).filter(a => a.floor > 0 && a.floor <= max && a.scene.length >= 15);
+}
+
+/** 生成记忆包（纯函数，便于测试）。cursor、每条的来源楼层、批次快照全部带走；锚点可选。 */
+export function buildPackage(
+  data: VaultData, chat: { id?: string; characterName?: string; length: number }, anchors?: VaultAnchor[],
+): VaultPackage {
   return {
     type: VAULT_PACKAGE_TYPE,
     version: VAULT_PACKAGE_VERSION,
     exportedAt: Date.now(),
     chat: { ...chat, length: Math.max(0, Math.floor(chat.length)) },
     data: JSON.parse(JSON.stringify(data)) as VaultData,
+    ...(anchors?.length ? { anchors: JSON.parse(JSON.stringify(anchors)) as VaultAnchor[] } : {}),
   };
 }
 
@@ -245,7 +264,9 @@ export interface ImportResult {
   ok: boolean;
   data?: VaultData;
   /** 给面板展示的核对信息 */
-  summary?: { cursor: number; events: number; withSource: number; chatLength: number; fixed: string[] };
+  summary?: { cursor: number; events: number; withSource: number; chatLength: number; anchors: number; fixed: string[] };
+  /** 包里带的逐楼锚点，由 UI 写回私有 IndexedDB */
+  anchors?: VaultAnchor[];
   error?: string;
 }
 
@@ -260,7 +281,7 @@ export function parsePackage(raw: unknown, chatLength: number, overrideCursor?: 
   const p = raw as Partial<VaultPackage> | null;
   if (!p || typeof p !== 'object') return { ok: false, error: '不是有效的 JSON 记忆包' };
   if (p.type !== VAULT_PACKAGE_TYPE) return { ok: false, error: `记忆包类型不匹配（期望 ${VAULT_PACKAGE_TYPE}）` };
-  if (p.version !== VAULT_PACKAGE_VERSION && p.version !== VAULT_PACKAGE_LEGACY_VERSION) {
+  if (!Number.isInteger(p.version) || (p.version as number) < VAULT_PACKAGE_MIN_VERSION || (p.version as number) > VAULT_PACKAGE_VERSION) {
     return { ok: false, error: `记忆包版本不支持：${String(p.version)}` };
   }
   if (!p.data || typeof p.data !== 'object' || !Array.isArray(p.data.events)) return { ok: false, error: '记忆包缺少 data.events' };
@@ -268,7 +289,7 @@ export function parsePackage(raw: unknown, chatLength: number, overrideCursor?: 
   const fixed: string[] = [];
   const max = Math.max(0, Math.floor(chatLength));
   const data = normalizeVaultData(p.data, max);
-  if (p.version === VAULT_PACKAGE_LEGACY_VERSION || int((p.data as any)?.relationsVersion, 1) < VAULT_RELATIONS_VERSION) {
+  if (p.version === VAULT_PACKAGE_LEGACY_VERSION || int((p.data as any)?.relationsVersion, 1) < VAULT_RELATIONS_VERSION) { // v1 无向关系
     const n = data.relations.filter(r => r.migrated).length;
     fixed.push(`旧版无向关系已拆成双向（新增 ${n} 条反向边），可到「关系网」页分别修正`);
   }
@@ -288,14 +309,19 @@ export function parsePackage(raw: unknown, chatLength: number, overrideCursor?: 
   const beyond = data.events.filter(e => e.sourceFloors[1] > cursor);
   if (beyond.length) fixed.push(`${beyond.length} 条事件的来源楼层超过已总结楼层，已保留但请核对游标`);
   data.cursor = cursor;
+  const anchors = normalizeAnchors(p.anchors, max);
+  if (anchors.length) fixed.push(`包内附带 ${anchors.length} 张逐楼锚点，导入后直接可用于细粒度召回`);
+  else if (Array.isArray(p.anchors)) fixed.push('包内锚点为空或楼层越界，已忽略');
   return {
     ok: true,
     data,
+    anchors: anchors.length ? anchors : undefined,
     summary: {
       cursor,
       events: data.events.length,
       withSource: data.events.filter(e => e.sourceFloors[1] > 0).length,
       chatLength: max,
+      anchors: anchors.length,
       fixed,
     },
   };

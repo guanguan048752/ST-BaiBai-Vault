@@ -18,6 +18,7 @@ import { mutateVault, pushBatch, undoLastBatch, vaultData } from './store';
 import { refreshVaultInjection } from './inject';
 import { invalidateVaultRecallCache } from './recall';
 import { syncVaultHidden } from './hide';
+import { anchorEndpoint, generateVaultAnchors } from './anchors';
 
 export const vaultEngineState = reactive({
   running: false,
@@ -175,6 +176,12 @@ export async function runVaultSummary(opts: RunVaultOptions = {}): Promise<Vault
     invalidateVaultRecallCache();
     refreshVaultInjection();
     void syncVaultHidden(); // 已总结的旧原文按「保留最近 N 楼」自动隐藏，失败只记日志不影响总结
+    // L0 锚点是独立的免费小模型管线：只补本批楼层、只补缺口，不阻塞总结结果返回。
+    if (vaultSettings.anchors.enabled && vaultSettings.anchors.autoAfterSummary && anchorEndpoint().key) {
+      void generateVaultAnchors({ from: slice.from, to: slice.endFloor })
+        .then(() => invalidateVaultRecallCache())
+        .catch(e => console.warn('[事件卡] 自动补齐锚点失败', e));
+    }
     vaultEngineState.lastRunAt = Date.now();
     vaultEngineState.lastStats = stats;
     status(`已保存至第 ${slice.endFloor} 楼：${stats}${slice.remaining ? `，还有 ${slice.remaining} 楼未装下` : ''}`, opts.onStatus);

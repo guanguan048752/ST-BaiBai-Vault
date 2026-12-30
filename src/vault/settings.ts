@@ -66,6 +66,24 @@ export interface VaultSettings {
     /** 结果缓存：同一轮重生成/翻页直接复用，省调用 */
     cache: boolean;
   };
+  /** L0 逐楼锚点：免费的 Qwen3-8B 场景卡，补事件卡召回粒度的不足 */
+  anchors: {
+    enabled: boolean;
+    /** 批量总结完成后自动补齐本批楼层的锚点（无 key 时安静跳过） */
+    autoAfterSummary: boolean;
+    /** 召回时把逐楼场景卡作为额外候选 */
+    includeInRecall: boolean;
+    /** 锚点也跑向量关（默认关：词法 + 实体/行为扩散已够，且省调用） */
+    useVector: boolean;
+    api: VaultEndpoint;
+    /** 并发请求数（多 key 或免费额度够用时可调高） */
+    concurrency: number;
+    /** 一次最多提取多少楼，避免一次点下去发几百个请求 */
+    maxFloorsPerRun: number;
+    lexicalTopK: number;
+    finalCount: number;
+    budgetChars: number;
+  };
   /** 提示词可编辑：协议主体在 prompt.ts，这里允许覆盖写作风格与附加要求 */
   prompts: { style: string; extra: string };
   ui: {
@@ -111,6 +129,18 @@ function defaults(): VaultSettings {
       recentWindow: 12,
       minFloors: 4,
       cache: true,
+    },
+    anchors: {
+      enabled: true,
+      autoAfterSummary: true,
+      includeInRecall: true,
+      useVector: false,
+      api: { url: 'https://api.siliconflow.cn/v1', key: '', model: 'Qwen/Qwen3-8B', timeoutSec: 40 },
+      concurrency: 3,
+      maxFloorsPerRun: 60,
+      lexicalTopK: 30,
+      finalCount: 4,
+      budgetChars: 1800,
     },
     prompts: { style: '', extra: '' },
     ui: { showTopBar: true, showQuickReply: false, showMenu: true, hideSummarized: true, keepVisible: 6 },
@@ -184,6 +214,23 @@ function normalize(raw: unknown): VaultSettings {
       recentWindow: Math.max(0, Math.floor(n(o.recall?.recentWindow, d.recall.recentWindow))),
       minFloors: Math.max(0, Math.floor(n(o.recall?.minFloors, d.recall.minFloors))),
       cache: b(o.recall?.cache, d.recall.cache),
+    },
+    anchors: {
+      enabled: b(o.anchors?.enabled, d.anchors.enabled),
+      autoAfterSummary: b(o.anchors?.autoAfterSummary, d.anchors.autoAfterSummary),
+      includeInRecall: b(o.anchors?.includeInRecall, d.anchors.includeInRecall),
+      useVector: b(o.anchors?.useVector, d.anchors.useVector),
+      api: {
+        url: s(o.anchors?.api?.url, d.anchors.api.url),
+        key: s(o.anchors?.api?.key, d.anchors.api.key),
+        model: s(o.anchors?.api?.model, d.anchors.api.model),
+        timeoutSec: Math.max(1, n(o.anchors?.api?.timeoutSec, d.anchors.api.timeoutSec)),
+      },
+      concurrency: Math.max(1, Math.min(8, Math.floor(n(o.anchors?.concurrency, d.anchors.concurrency)))),
+      maxFloorsPerRun: Math.max(1, Math.floor(n(o.anchors?.maxFloorsPerRun, d.anchors.maxFloorsPerRun))),
+      lexicalTopK: Math.max(1, Math.floor(n(o.anchors?.lexicalTopK, d.anchors.lexicalTopK))),
+      finalCount: Math.max(1, Math.floor(n(o.anchors?.finalCount, d.anchors.finalCount))),
+      budgetChars: Math.max(300, Math.floor(n(o.anchors?.budgetChars, d.anchors.budgetChars))),
     },
     prompts: { style: s(o.prompts?.style, ''), extra: s(o.prompts?.extra, '') },
     ui: {

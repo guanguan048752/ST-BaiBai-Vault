@@ -17,7 +17,14 @@ import { cleanForSummary } from './slice';
 import { setVaultRecallText, formatRecallLine } from './inject';
 import { vaultSettings, vaultMode, effectiveEndpoint } from './settings';
 import { vaultData } from './store';
-import type { VaultData, VaultEvent } from './types';
+import { tokenize } from './text';
+import { getVaultKV, putVaultKV, VECTOR_STORE, vaultHash } from './idb';
+import {
+  anchorDoc, formatAnchorLine, loadAnchorRecords, planAnchorRecall, vaultAnchorState,
+} from './anchors';
+import type { VaultAnchor, VaultData, VaultEvent } from './types';
+
+export { tokenize };
 
 export interface RecallGate {
   name: string;
@@ -31,25 +38,11 @@ export const vaultRecallDebug = reactive({
   status: '未运行',
   gates: [] as RecallGate[],
   hits: [] as Array<{ id: string; score: number; reason: string }>,
+  anchorHits: [] as Array<{ id: string; floor: number; reason: string }>,
   lastRunAt: 0,
 });
 
 /* ============ 纯函数：可测试的关卡 ============ */
-
-/** 中文二元切分 + 英文/数字词。不引入分词 WASM，短文本记忆足够且零依赖。 */
-export function tokenize(text: string): string[] {
-  const s = String(text ?? '').toLowerCase();
-  const out: string[] = [];
-  const chunks = s.match(/[\u4e00-\u9fff]+|[a-z0-9_]+/gu) ?? [];
-  for (const c of chunks) {
-    if (/^[a-z0-9_]+$/.test(c)) { if (c.length > 1) out.push(c); continue; }
-    for (let i = 0; i < c.length; i++) {
-      out.push(c[i]);
-      if (i + 1 < c.length) out.push(c.slice(i, i + 2));
-    }
-  }
-  return out;
-}
 
 /** 事件的检索文本：标题 + 概要（去掉来源标记）+ 参与人 + 记忆用途。 */
 export function eventDoc(e: VaultEvent): string {
@@ -232,48 +225,10 @@ export function planVaultRecall(
 
 /* ============ 运行时：外部调用与编排 ============ */
 
-/** 向量缓存：IndexedDB，按 chatId|eventId|docHash 存 float32，避免 chat 文件膨胀。 */
-const DB_NAME = 'baibai_vault_vectors';
-const STORE = 'vectors';
-let dbPromise: Promise<IDBDatabase | null> | null = null;
-const memoryFallback = new Map<string, number[]>();
-
-function openDb(): Promise<IDBDatabase | null> {
-  if (dbPromise) return dbPromise;
-  dbPromise = new Promise(resolve => {
-    try {
-      const req = indexedDB.open(DB_NAME, 1);
-      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE); };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch { resolve(null); }
-  });
-  return dbPromise;
-}
-async function getVec(key: string): Promise<number[] | null> {
-  if (memoryFallback.has(key)) return memoryFallback.get(key)!;
-  const db = await openDb();
-  if (!db) return null;
-  return new Promise(resolve => {
-    try {
-      const r = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-      r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result as number[] : null);
-      r.onerror = () => resolve(null);
-    } catch { resolve(null); }
-  });
-}
-async function putVec(key: string, vec: number[]): Promise<void> {
-  memoryFallback.set(key, vec);
-  const db = await openDb();
-  if (!db) return;
-  try { db.transaction(STORE, 'readwrite').objectStore(STORE).put(vec, key); } catch { /* 配额满:内存兜底 */ }
-}
-
-function docHash(text: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
-  return (h >>> 0).toString(16);
-}
+/** 向量缓存走共享私有库（与 L0 锚点同库不同 store），按 chatId|eventId|docHash 存。 */
+const getVec = (key: string) => getVaultKV<number[]>(VECTOR_STORE, key);
+const putVec = (key: string, vec: number[]) => putVaultKV(VECTOR_STORE, key, vec);
+const docHash = vaultHash;
 
 function endpointUrl(ep: { url: string }, suffix: string): string {
   return `${ep.url.replace(/\/+$/, '').replace(/\/(embeddings|rerank|chat\/completions)$/i, '')}/${suffix}`;
@@ -303,27 +258,27 @@ function cosine(a: number[], b: number[]): number {
   return na && nb ? dot / Math.sqrt(na * nb) : 0;
 }
 
-async function denseScores(query: string, events: VaultEvent[], signal?: AbortSignal): Promise<Map<string, number>> {
+/** 事件卡与 L0 锚点共用的向量关：按 id|文档指纹缓存，原文不变不重复花额度。 */
+async function denseForDocs(query: string, docs: Array<{ id: string; doc: string }>, signal?: AbortSignal): Promise<Map<string, number>> {
   const out = new Map<string, number>();
-  if (!events.length || !query.trim()) return out;
+  if (!docs.length || !query.trim()) return out;
   const chatId = getContext()?.getCurrentChatId?.() ?? '';
-  const docs = events.map(eventDoc);
-  const keys = events.map((e, i) => `${chatId}|${e.id}|${docHash(docs[i])}`);
+  const keys = docs.map(d => `${chatId}|${d.id}|${docHash(d.doc)}`);
   const cached: Array<number[] | null> = [];
   for (const k of keys) cached.push(await getVec(k));
   const missingIdx = docs.map((_d, i) => i).filter(i => !cached[i]);
-  // 查询向量单独一次，文档按 30 条一批（多数 embedding 端点的批量上限），命中缓存的文档不重复花额度。
+  // 查询向量单独一次，文档按 30 条一批（多数 embedding 端点的批量上限）。
   const qv = (await embedTexts([query], signal))[0];
   if (!qv?.length) throw new Error('embedding 返回空查询向量');
   for (let s = 0; s < missingIdx.length; s += 30) {
     const group = missingIdx.slice(s, s + 30);
-    const vecs = await embedTexts(group.map(i => docs[i]), signal);
+    const vecs = await embedTexts(group.map(i => docs[i].doc), signal);
     if (vecs.length !== group.length) throw new Error('embedding 返回条数不符');
     group.forEach((i, k) => { cached[i] = vecs[k]; void putVec(keys[i], vecs[k]); });
   }
-  for (let i = 0; i < events.length; i++) {
+  for (let i = 0; i < docs.length; i++) {
     const v = cached[i];
-    if (v) out.set(events[i].id, cosine(qv, v));
+    if (v) out.set(docs[i].id, cosine(qv, v));
   }
   return out;
 }
@@ -350,6 +305,8 @@ export function recallWorthRunning(): boolean {
   const cfg = vaultSettings.recall;
   if (chat.length < cfg.minFloors) return false;
   const windowFrom = Math.max(1, chat.length - cfg.recentWindow);
+  // 锚点在 IndexedDB 里，读一次比在门槛关里同步判断更可靠（没有锚点时本轮只是空跑一次本地读）。
+  if (vaultSettings.anchors.enabled && vaultSettings.anchors.includeInRecall) return true;
   return vaultData.events.some(e => e.sourceFloors[1] < windowFrom);
 }
 
@@ -360,7 +317,7 @@ function cacheKey(query: string): string {
   const chat = getContext()?.chat ?? [];
   const last = chat[chat.length - 1]?.mes ?? '';
   const cfg = vaultSettings.recall;
-  return `${getContext()?.getCurrentChatId?.() ?? ''}|${chat.length}|${docHash(last.slice(-800))}|${docHash(query)}|${docHash(vaultData.events.map(e => e.id).join(','))}|${cfg.lexicalTopK},${cfg.denseTopK},${cfg.finalCount},${cfg.budgetChars}`;
+  return `${getContext()?.getCurrentChatId?.() ?? ''}|${chat.length}|${docHash(last.slice(-800))}|${docHash(query)}|${docHash(vaultData.events.map(e => e.id).join(','))}|${cfg.lexicalTopK},${cfg.denseTopK},${cfg.finalCount},${cfg.budgetChars}|${vaultAnchorState.lastRunAt}`;
 }
 
 /** 执行一轮召回并写注入槽。生成拦截器里 await；任何失败静默降级。 */
@@ -379,6 +336,7 @@ export async function runVaultRecall(signal?: AbortSignal): Promise<void> {
   }
   vaultRecallDebug.gates = [];
   vaultRecallDebug.hits = [];
+  vaultRecallDebug.anchorHits = [];
   vaultRecallDebug.status = '召回中';
   try {
     // 门槛关记录
@@ -391,7 +349,7 @@ export async function runVaultRecall(signal?: AbortSignal): Promise<void> {
     let rr = new Map<string, number>();
     if (cfg.useVector) {
       if (cfg.gates.dense) {
-        try { dense = await denseScores(query.text, pool, signal); }
+        try { dense = await denseForDocs(query.text, pool.map(e => ({ id: e.id, doc: eventDoc(e) })), signal); }
         catch (e) { console.warn('[事件卡] 向量关降级：', e); }
       }
       if (cfg.gates.rerank) {
@@ -412,11 +370,34 @@ export async function runVaultRecall(signal?: AbortSignal): Promise<void> {
       score: Number((plan.candidates.find(c => c.id === e.id)?.score ?? 0).toFixed(3)),
       reason: plan.candidates.find(c => c.id === e.id)?.reason.join('+') ?? '',
     }));
+    // Ⓐ～Ⓕ 逐楼锚点关：与事件卡并列的第二条召回线，命中能直接定位到「第几楼的哪一幕」。
+    const aCfg = vaultSettings.anchors;
+    let anchorText = '';
+    if (aCfg.enabled && aCfg.includeInRecall) {
+      const chatId = getContext()?.getCurrentChatId?.() ?? '';
+      const recs = await loadAnchorRecords(chatId);
+      const allAnchors = [...recs.values()].flatMap(r => r.anchors).filter(a => a.floor < windowFrom);
+      let anchorDense = new Map<string, number>();
+      if (cfg.useVector && cfg.gates.dense && aCfg.useVector && allAnchors.length) {
+        try { anchorDense = await denseForDocs(query.text, allAnchors.map(a => ({ id: a.id, doc: anchorDoc(a) })), signal); }
+        catch (e) { console.warn('[事件卡] 锚点向量关降级：', e); }
+      }
+      const ar = planAnchorRecall(allAnchors, query, anchorDense, {
+        lexicalTopK: aCfg.lexicalTopK, finalCount: aCfg.finalCount,
+        budgetChars: aCfg.budgetChars, windowFrom,
+        entity: cfg.gates.entity, causal: cfg.gates.causal,
+      });
+      vaultRecallDebug.gates.push(...ar.gates);
+      vaultRecallDebug.anchorHits = ar.selected.map(a => ({ id: a.id, floor: a.floor, reason: '锚点关卡' }));
+      if (ar.selected.length) anchorText = `\n[相关场景（逐楼锚点）]\n${ar.selected.map(formatAnchorLine).join('\n')}`;
+    }
     const text = plan.selected.length
-      ? `[相关回忆]\n${plan.selected.map(formatRecallLine).join('\n')}`
-      : '';
+      ? `[相关回忆]\n${plan.selected.map(formatRecallLine).join('\n')}${anchorText}`
+      : anchorText.trimStart();
     setVaultRecallText(text);
-    vaultRecallDebug.status = text ? `召回完成：${plan.selected.length} 条` : '召回完成：无内容达标';
+    vaultRecallDebug.status = text
+      ? `召回完成：${plan.selected.length} 条事件卡 + ${vaultRecallDebug.anchorHits.length} 张锚点`
+      : '召回完成：无内容达标';
     vaultRecallDebug.lastRunAt = Date.now();
     if (cfg.cache) cached = { key, text };
   } catch (e) {

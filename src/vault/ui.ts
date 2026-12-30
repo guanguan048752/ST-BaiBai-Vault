@@ -18,6 +18,10 @@ import { countVaultHidden, showAllVaultHidden, syncVaultHidden } from './hide';
 import { cancelVaultSummary, runVaultSummary, vaultEngineState } from './engine';
 import { refreshVaultInjection } from './inject';
 import { invalidateVaultRecallCache, vaultRecallDebug } from './recall';
+import {
+  anchorStats, cancelVaultAnchors, clearAnchorRecords, exportAnchors, generateVaultAnchors,
+  importAnchors, vaultAnchorState,
+} from './anchors';
 import { VAULT_MEMORY_ROLES } from './types';
 import type { VaultArc, VaultCharacter, VaultEvent, VaultItem, VaultLocation, VaultRelation } from './types';
 
@@ -36,6 +40,14 @@ const TABS: Array<[Tab, string]> = [
 let tab: Tab = 'events';
 let editing: { kind: string; key: string } | null = null;
 let statusText = '';
+/** 锚点统计来自 IndexedDB，异步刷新后缓存给管理页渲染。 */
+let anchorStat = { built: 0, total: 0, missing: 0, cards: 0 };
+async function refreshAnchorStats(redraw = false): Promise<void> {
+  const ctx = getContext();
+  const chatId = ctx?.getCurrentChatId?.() ?? '';
+  anchorStat = chatId ? await anchorStats(chatId, ctx?.chat ?? []) : { built: 0, total: 0, missing: 0, cards: 0 };
+  if (redraw && tab === 'manage') renderVaultPanel();
+}
 
 function esc(v: unknown): string {
   return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
@@ -134,11 +146,30 @@ function toolsHtml(): string {
   </div>`;
 }
 
+/** L0 锚点的状态与操作，跟其它不常用操作一起放在数据管理页。 */
+function anchorsHtml(): string {
+  const a = vaultSettings.anchors;
+  const s = anchorStat;
+  const running = vaultAnchorState.running;
+  return `<div class="v-section"><h3>L0 逐楼记忆锚点（免费 Qwen3-8B 场景卡）</h3>
+    <div class="v-meta">把每楼原文写成 60～180 字场景卡，用于「提起某个动作/物件/地点」时的细粒度召回。已成功楼层记正文指纹，原文不变就不会重复调用；失败楼层留作缺口，下次只补缺口。默认并发 ${a.concurrency}、单次最多 ${a.maxFloorsPerRun} 楼。</div>
+    <div class="v-row" style="margin-top:9px"><span class="v-meta" id="v-anchor-status">${running ? esc(vaultAnchorState.status) : `已生成 ${s.built}/${s.total} 楼 · 缺漏 ${s.missing} 楼 · ${s.cards} 张场景卡`}</span></div>
+    <div class="v-actions">
+      <button class="v-primary" data-action="anchor-generate" ${running || !a.enabled ? 'disabled' : ''}>生成 / 补齐缺漏</button>
+      <button data-action="anchor-stop" ${running ? '' : 'disabled'}>停止</button>
+      <button data-action="anchor-refresh">刷新统计</button>
+      <button class="v-danger" data-action="anchor-clear" ${running ? 'disabled' : ''}>清空本聊天锚点</button>
+    </div>
+    <div class="v-meta" style="margin-top:7px">端点/模型/Key 与「总结后自动补齐」开关在「设置」页；不填 Key 时自动补齐会安静跳过。生成过程中可以继续聊天，已完成的楼层会保留。</div>
+  </div>`;
+}
+
 /** 不常用的操作集中放这里，避免顶部工具栏挡住下面各页的内容。 */
 function manageHtml(): string {
   const hidden = countVaultHidden();
   const u = vaultSettings.ui;
-  return `<div class="v-section"><h3>自动隐藏已总结的原文</h3>
+  return `${anchorsHtml()}
+  <div class="v-section"><h3>自动隐藏已总结的原文</h3>
     <div class="v-meta">按「已总结到第几楼」计算边界：只隐藏已总结且不在最近可见窗口的楼，走 ST 原生 /hide，原文仍留在聊天文件里，回退游标或「全部显示」即可恢复。</div>
     <div class="v-row" style="margin-top:9px">
       <label><input type="checkbox" data-s="ui.hideSummarized" ${u.hideSummarized ? 'checked' : ''}> 自动隐藏已总结原文</label>
@@ -165,11 +196,13 @@ function manageHtml(): string {
       <button data-action="import">导入记忆包</button>
       <input type="file" id="v-file" accept="application/json,.json" style="display:none">
     </div>
-    <div class="v-meta">导出包含游标、每张卡的来源楼层、人物、关系、地点、物品与回退批次；导入时可选使用包内游标或当前面板填写的游标。</div>
+    <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-export-anchors" checked> 导出时一并带上逐楼锚点（${anchorStat.cards} 张）</label></div>
+    <div class="v-meta">导出包含游标、每张卡的来源楼层、人物、关系、地点、物品、回退批次与可选锚点；导入时可选使用包内游标或当前面板填写的游标。</div>
   </div>
   <div class="v-section"><h3>删档</h3>
     <div class="v-meta">只清空当前聊天的事件卡记忆（chat_metadata 里的本扩展 key），不删聊天记录、不动原版柏宝书数据。建议先导出一份再删档，用来测试重新导入能否还原。</div>
-    <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-reset-unhide" checked> 删档时同时恢复被隐藏的原文</label></div>
+    <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-reset-unhide" checked> 删档时同时恢复被隐藏的原文</label>
+      <label><input type="checkbox" id="v-reset-anchors" checked> 同时清空本聊天的 L0 锚点</label></div>
     <div class="v-actions"><button class="v-danger" data-action="reset">删档（清空本聊天记忆）</button></div>
   </div>`;
 }
@@ -344,6 +377,27 @@ function settingsHtml(): string {
       `<label><input type="checkbox" data-s="recall.gates.${k}" ${r.gates[k] ? 'checked' : ''}> ${k}</label>`).join('')}</div>
     <div class="v-actions"><button data-action="save-settings">保存设置</button></div>
   </div>
+  <div class="v-section"><h3>L0 逐楼锚点（免费 Qwen3-8B 场景卡，补细粒度召回）</h3>
+    <div class="v-meta">每楼一次小模型调用，把原文写成 60～180 字场景卡（scene / edges / where）；成功楼记正文指纹，永不重复请求。只在「数据管理 → 生成/补齐」或总结后自动补齐时运行，不逐轮触发。</div>
+    <div class="v-row" style="margin-top:8px">
+      ${chk('anchors.enabled', s.anchors.enabled, '启用 L0 锚点')}
+      ${chk('anchors.autoAfterSummary', s.anchors.autoAfterSummary, '总结后自动补齐本批楼层')}
+      ${chk('anchors.includeInRecall', s.anchors.includeInRecall, '召回时纳入逐楼场景卡')}
+      ${chk('anchors.useVector', s.anchors.useVector, '锚点也跑向量关（需先开向量）')}
+    </div>
+    <div class="v-grid" style="margin-top:8px">
+      <label class="v-field">L0 端点 URL<input data-s="anchors.api.url" value="${attr(s.anchors.api.url)}"></label>
+      <label class="v-field">L0 模型<input data-s="anchors.api.model" value="${attr(s.anchors.api.model)}"></label>
+      <label class="v-field">Key（留空复用召回设置里的 key）<input data-s="anchors.api.key" type="password" value="${attr(s.anchors.api.key)}"></label>
+      <label class="v-field">单次超时秒<input data-s="anchors.api.timeoutSec" type="number" value="${s.anchors.api.timeoutSec}"></label>
+      <label class="v-field">并发数（1-8）<input data-s="anchors.concurrency" type="number" value="${s.anchors.concurrency}"></label>
+      <label class="v-field">单次最多楼数<input data-s="anchors.maxFloorsPerRun" type="number" value="${s.anchors.maxFloorsPerRun}"></label>
+      <label class="v-field">锚点词法候选<input data-s="anchors.lexicalTopK" type="number" value="${s.anchors.lexicalTopK}"></label>
+      <label class="v-field">锚点最终条数<input data-s="anchors.finalCount" type="number" value="${s.anchors.finalCount}"></label>
+      <label class="v-field">锚点字符预算<input data-s="anchors.budgetChars" type="number" value="${s.anchors.budgetChars}"></label>
+    </div>
+    <div class="v-actions"><button data-action="save-settings">保存设置</button><span class="v-meta">生成/补齐按钮在「数据管理」页</span></div>
+  </div>
   <div class="v-section"><h3>提示词附加</h3>
     <label class="v-field">写作风格覆盖<textarea data-s="prompts.style">${esc(s.prompts.style)}</textarea></label>
     <label class="v-field" style="margin-top:8px">附加要求<textarea data-s="prompts.extra">${esc(s.prompts.extra)}</textarea></label>
@@ -361,7 +415,10 @@ function debugHtml(): string {
     ${vaultRecallDebug.gates.length ? '' : '<div class="v-empty">还没有跑过召回。生成新回复前会自动执行。</div>'}
   </div>
   <div class="v-section"><h3>命中详情</h3><table class="v-table"><tr><th>事件</th><th>分数</th><th>命中关卡</th></tr>
-    ${vaultRecallDebug.hits.map(h => `<tr><td>${esc(h.id)}</td><td>${h.score}</td><td>${esc(h.reason)}</td></tr>`).join('')}</table></div>`;
+    ${vaultRecallDebug.hits.map(h => `<tr><td>${esc(h.id)}</td><td>${h.score}</td><td>${esc(h.reason)}</td></tr>`).join('')}</table></div>
+  <div class="v-section"><h3>逐楼锚点命中（${vaultRecallDebug.anchorHits.length}）</h3><table class="v-table"><tr><th>锚点</th><th>楼层</th></tr>
+    ${vaultRecallDebug.anchorHits.map(h => `<tr><td>${esc(h.id)}</td><td>#${h.floor}</td></tr>`).join('')}</table>
+    ${vaultRecallDebug.anchorHits.length ? '' : '<div class="v-meta">本轮没有锚点达标。可到「数据管理」页生成/补齐锚点。</div>'}</div>`;
 }
 
 function bodyHtml(): string {
@@ -421,12 +478,8 @@ function saveSettingsFrom(root: ShadowRoot): void {
   root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-s]').forEach(el => {
     const key = el.dataset.s!;
     const value = el instanceof HTMLInputElement && el.type === 'checkbox' ? el.checked
-      : key.endsWith('maxTokens') || key.endsWith('maxFloors') || key.endsWith('maxChars') || key.endsWith('delayFloors')
-        || key.endsWith('retries') || key.endsWith('depth') || key.endsWith('maxRecentEvents') || key.endsWith('TopK')
-        || key.endsWith('finalCount') || key.endsWith('budgetChars') || key.endsWith('recentWindow') || key.endsWith('minFloors')
-        || key.endsWith('denseThreshold') || key.endsWith('rerankThreshold') || key.endsWith('keepVisible')
-        || key === 'request.temperature'
-        ? num(el.value) : el.value;
+      : el instanceof HTMLInputElement && el.type === 'number' ? num(el.value)
+        : el.value;
     setSetting(key, value);
   });
   statusText = '设置已保存';
@@ -530,7 +583,27 @@ function bindPanelEvents(root: ShadowRoot): void {
     ev.stopPropagation();
     switch (action) {
       case 'close': closeVaultPanel(); break;
-      case 'tab': tab = (target.dataset.tab as Tab) || 'events'; editing = null; renderVaultPanel(); break;
+      case 'tab':
+        tab = (target.dataset.tab as Tab) || 'events'; editing = null; renderVaultPanel();
+        if (tab === 'manage') void refreshAnchorStats(true);
+        break;
+      case 'anchor-generate': {
+        statusText = '开始提取逐楼锚点…'; renderVaultPanel();
+        const r = await generateVaultAnchors({ onProgress: (d, t) => { statusText = `锚点提取 ${d}/${t}`; } });
+        statusText = r.ok ? (r.cancelled ? `已停止，成功 ${r.done} 楼` : `锚点完成：新增 ${r.done} 楼、失败 ${r.failed} 楼`) : `锚点失败：${r.error}`;
+        invalidateVaultRecallCache();
+        await refreshAnchorStats(); renderVaultPanel();
+        break;
+      }
+      case 'anchor-stop': cancelVaultAnchors(); statusText = '已请求停止锚点任务'; renderVaultPanel(); break;
+      case 'anchor-refresh': await refreshAnchorStats(); statusText = `锚点：已生成 ${anchorStat.built}/${anchorStat.total} 楼`; renderVaultPanel(); break;
+      case 'anchor-clear': {
+        if (!window.confirm('确定清空当前聊天的全部 L0 锚点？事件卡记忆不受影响，可重新生成或从记忆包导入。')) break;
+        await clearAnchorRecords(getContext()?.getCurrentChatId?.() ?? '');
+        invalidateVaultRecallCache(); await refreshAnchorStats();
+        statusText = '已清空本聊天的逐楼锚点'; renderVaultPanel();
+        break;
+      }
       case 'summarize': case 'summarize-to': {
         statusText = '开始总结…'; renderVaultPanel();
         const targetFloor = action === 'summarize-to' ? num(q<HTMLInputElement>(root, '#v-target')?.value) : undefined;
@@ -583,17 +656,22 @@ function bindPanelEvents(root: ShadowRoot): void {
         const unhide = q<HTMLInputElement>(root, '#v-reset-unhide')?.checked !== false;
         resetVault();
         if (unhide) await showAllVaultHidden();
+        const clearA = q<HTMLInputElement>(root, '#v-reset-anchors')?.checked !== false;
+        if (clearA) await clearAnchorRecords(getContext()?.getCurrentChatId?.() ?? '');
         invalidateVaultRecallCache();
         refreshVaultInjection();
-        statusText = `已删档：游标归 0、${vaultData.events.length} 张卡${unhide ? '，并已恢复被隐藏的原文' : ''}。现在可以重新导入记忆包验证还原。`;
+        await refreshAnchorStats();
+        statusText = `已删档：游标归 0、${vaultData.events.length} 张卡${unhide ? '，并已恢复被隐藏的原文' : ''}${clearA ? '，锚点也已清空' : ''}。现在可以重新导入记忆包验证还原。`;
         renderVaultPanel();
         break;
       }
       case 'export': {
         const ctx = getContext();
+        const withAnchors = q<HTMLInputElement>(root, '#v-export-anchors')?.checked !== false;
+        const anchors = withAnchors ? await exportAnchors(ctx?.getCurrentChatId?.() ?? '') : [];
         const pkg = buildPackage(vaultData, {
           id: ctx?.getCurrentChatId?.(), characterName: ctx?.name2, length: chatLength(),
-        });
+        }, anchors);
         const blob = new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -601,7 +679,7 @@ function bindPanelEvents(root: ShadowRoot): void {
         a.download = `vault-memory-${(ctx?.name2 || 'chat').replace(/[^\w\u4e00-\u9fff-]/g, '_')}-${new Date().toISOString().slice(0, 10)}.json`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 2000);
-        statusText = `已导出：cursor=${pkg.data.cursor}，${pkg.data.events.length} 条事件（含来源楼层）`;
+        statusText = `已导出：cursor=${pkg.data.cursor}，${pkg.data.events.length} 条事件（含来源楼层）${pkg.anchors?.length ? `，${pkg.anchors.length} 张锚点` : ''}`;
         renderVaultPanel();
         break;
       }
@@ -648,10 +726,12 @@ function bindPanelEvents(root: ShadowRoot): void {
       const res = parsePackage(raw, chatLength(), ownCursor);
       if (!res.ok || !res.data) { statusText = `导入失败：${res.error}`; renderVaultPanel(); return; }
       applyPackage(res.data);
+      if (res.anchors?.length) await importAnchors(getContext()?.getCurrentChatId?.() ?? '', res.anchors);
       invalidateVaultRecallCache();
       refreshVaultInjection();
       void syncVaultHidden();
-      statusText = `导入成功：已还原到第 ${res.summary?.cursor} 楼、${res.summary?.withSource} 条概要带来源楼层${res.summary?.fixed.length ? `；${res.summary.fixed.join('；')}` : ''}`;
+      await refreshAnchorStats();
+      statusText = `导入成功：已还原到第 ${res.summary?.cursor} 楼、${res.summary?.withSource} 条概要带来源楼层${res.summary?.anchors ? `、${res.summary.anchors} 张锚点` : ''}${res.summary?.fixed.length ? `；${res.summary.fixed.join('；')}` : ''}`;
       renderVaultPanel();
     } catch (e) {
       statusText = `导入失败：${e instanceof Error ? e.message : String(e)}`;
@@ -755,20 +835,35 @@ export function bindVaultUI(): void {
       refreshVaultInjection();
       // 切聊天后按新聊天的 cursor 重算隐藏边界（稍延迟，等 ST 完成聊天渲染）。
       setTimeout(() => void syncVaultHidden(), 300);
+      void refreshAnchorStats();
     });
   }
   void syncVaultHidden(); // 启动后把旧存档里「已总结但还露在外面」的原文收起来
+  void refreshAnchorStats();
   // 数据/引擎状态变化时重绘；面板未打开则跳过，避免无谓 DOM 操作。
   let rev = vaultMeta.rev;
   let lastState = '';
+  let anchorLastRun = vaultAnchorState.lastRunAt;
   setInterval(() => {
-    const sig = `${vaultEngineState.running}|${vaultEngineState.status}|${vaultRecallDebug.status}`;
+    const sig = `${vaultEngineState.running}|${vaultEngineState.status}|${vaultRecallDebug.status}|${vaultAnchorState.status}`;
     const root = shadow();
     if (!root?.querySelector('[data-panel]')) return;
     // 状态栏单独更新，不必整页重建。
     const status = q<HTMLElement>(root, '.v-status');
     const text = vaultEngineState.running ? vaultEngineState.status : (statusText || vaultEngineState.lastError || '就绪');
     if (status && status.textContent !== text) status.textContent = text;
+    // 锚点任务可能跑几分钟：只更新管理页那一行进度，不整页重绘（会冲掉按钮/勾选框状态）。
+    const anchorLabel = q<HTMLElement>(root, '#v-anchor-status');
+    if (anchorLabel) {
+      const t = vaultAnchorState.running
+        ? `${vaultAnchorState.status}（${vaultAnchorState.done + vaultAnchorState.failed}/${vaultAnchorState.total}）`
+        : `已生成 ${anchorStat.built}/${anchorStat.total} 楼 · 缺漏 ${anchorStat.missing} 楼 · ${anchorStat.cards} 张场景卡`;
+      if (anchorLabel.textContent !== t) anchorLabel.textContent = t;
+    }
+    if (anchorLastRun !== vaultAnchorState.lastRunAt) {
+      anchorLastRun = vaultAnchorState.lastRunAt;
+      void refreshAnchorStats(tab === 'manage');
+    }
     // 正在编辑表单、或停在设置/数据管理页时不整页重绘：会冲掉未提交的控件值。
     if (root.querySelector('[data-f]') || tab === 'settings' || tab === 'manage') {
       rev = vaultMeta.rev; lastState = sig;

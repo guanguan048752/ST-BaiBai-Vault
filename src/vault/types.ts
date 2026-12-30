@@ -10,11 +10,12 @@
  */
 
 export const VAULT_KEY = 'baibai_book_vault';
-export const VAULT_VERSION = 2;
+export const VAULT_VERSION = 3;
 export const VAULT_PACKAGE_TYPE = 'BaiBaiBookVaultMemory';
-export const VAULT_PACKAGE_VERSION = 2;
-/** 兼容读取旧记忆包（无向关系、无 attitude/significance）。 */
+export const VAULT_PACKAGE_VERSION = 3;
+/** 兼容读取旧记忆包（1=无向关系，2=无 L0 锚点）。 */
 export const VAULT_PACKAGE_LEGACY_VERSION = 1;
+export const VAULT_PACKAGE_MIN_VERSION = 1;
 /** 关系网从「无向一条边」升级到「有向双边」的数据版本。 */
 export const VAULT_RELATIONS_VERSION = 2;
 
@@ -133,6 +134,25 @@ export interface VaultItem {
   lastFloor?: number;
 }
 
+/**
+ * L0 逐楼记忆锚点：把一层楼的原文改写成可检索的场景卡。
+ * 与事件卡是两条独立管线：事件卡=跨楼的大总结（召回粒度粗），锚点=逐楼的具体事实（召回粒度细）。
+ */
+export interface VaultAnchor {
+  /** `atom-<floor>-<idx>`，一楼最多两张 */
+  id: string;
+  /** 1-based 楼层 */
+  floor: number;
+  /** 自足的场景叙述，通常 60～180 字 */
+  scene: string;
+  /** 谁对谁做了什么，最多 3 条 */
+  edges: Array<{ s: string; t: string; r: string }>;
+  /** 场景地点，无明确地点时空串 */
+  where: string;
+  /** 0～1，scene 长度 / edges / where 的加权 */
+  quality: number;
+}
+
 /** 一次批量总结的批次记录。snapshot 是「本次落盘前」的核心快照，供回退原样还原。 */
 export interface VaultBatch {
   id: string;
@@ -173,6 +193,8 @@ export interface VaultPackage {
   exportedAt: number;
   chat: { id?: string; characterName?: string; length: number };
   data: VaultData;
+  /** 可选的 L0 锚点（IndexedDB 里的那份）；导包时一并带走，删档重导也能还原细粒度召回 */
+  anchors?: VaultAnchor[];
 }
 
 export const VAULT_MAX_BATCHES = 20;
