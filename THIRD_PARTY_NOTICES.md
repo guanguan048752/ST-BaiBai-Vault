@@ -1,5 +1,8 @@
 # 第三方声明
 
+Based on LittleWhiteBox by biex — https://github.com/RT15548/LittleWhiteBox
+（SillyTavern-MemoryVault 的 LICENSE 附加条款要求引用/修改其任何文件时注明原作者 biex；此处按其推荐格式给出。）
+
 ## SillyTavern-MemoryVault（Apache License 2.0）
 
 本项目的 **L0 逐楼记忆锚点**功能参考并改写了
@@ -9,6 +12,16 @@
 
 相关实现位于 `src/vault/anchors.ts`：`ANCHOR_SYSTEM_PROMPT` 的规则表述与示例改写自上述
 Apache-2.0 材料，其余（存储、增量指纹、并发/取消、召回关卡、导入导出、UI）为本项目自行实现。
+
+v2.3.0 的召回增强另外引用/改写了以下 Apache-2.0 材料：
+
+| 上游文件 | 本项目对应 | 方式 |
+|---|---|---|
+| `vector/utils/stopwords-base.js`（其头部注明由 stopwords-iso, MIT 快照生成） | `src/vault/vendor/stopwords.ts` | 数据表原样复制，仅加来源注释与 `.ts` 扩展名 |
+| `vector/retrieval/diffusion.js`（PPR / Page 1998 / Haveliwala 2002） | `src/vault/diffusion.ts` | 算法改写：无 `rVector`，R 语义通道换成锚点向量余弦；列归一化、幂迭代、余弦门同思路精简实现 |
+| `vector/retrieval/l1-evidence-selection.js`（MMR、RRF、时间保护） | `src/vault/evidence.ts` | 选择策略改写：chunk 按楼生成、不建 Dexie chunk-store、向量缓存共用私有库 |
+| `vector/retrieval/entity-matcher.js` / `entity-lexicon.js` | `src/vault/lexical.ts` | 别名归一与可信实体表思路，索引仍是本项目自有 BM25 |
+| `vector/llm/siliconflow.js` 的多 Key 轮询口径 | `src/vault/keys.ts`，`settings.ts` / `anchors.ts` | 分隔符与轮换语义，状态收敛到一处 |
 
 上游许可：Apache License, Version 2.0，Copyright 2025 biex。
 其 NOTICE 记载该作品包含源自 [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox) 的软件，

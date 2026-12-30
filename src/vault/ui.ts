@@ -22,6 +22,7 @@ import {
   anchorStats, cancelVaultAnchors, clearAnchorRecords, exportAnchors, generateVaultAnchors,
   importAnchors, vaultAnchorState,
 } from './anchors';
+import { clearVaultKV, VECTOR_STORE } from './idb';
 import { VAULT_MEMORY_ROLES } from './types';
 import type { VaultArc, VaultCharacter, VaultEvent, VaultItem, VaultLocation, VaultRelation } from './types';
 
@@ -199,10 +200,15 @@ function manageHtml(): string {
     <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-export-anchors" checked> 导出时一并带上逐楼锚点（${anchorStat.cards} 张）</label></div>
     <div class="v-meta">导出包含游标、每张卡的来源楼层、人物、关系、地点、物品、回退批次与可选锚点；导入时可选使用包内游标或当前面板填写的游标。</div>
   </div>
+  <div class="v-section"><h3>本地向量缓存</h3>
+    <div class="v-meta">事件卡、逐楼锚点与「原文片段」的向量按正文指纹存在私有 IndexedDB，原文不变不重复请求。开过向量关后本聊天可能积累几千条；清空只会让下次召回重新算一遍，不影响聊天记录、事件卡与锚点。</div>
+    <div class="v-actions" style="margin-top:8px"><button data-action="vector-clear">清空本聊天的向量缓存</button></div>
+  </div>
   <div class="v-section"><h3>删档</h3>
     <div class="v-meta">只清空当前聊天的事件卡记忆（chat_metadata 里的本扩展 key），不删聊天记录、不动原版柏宝书数据。建议先导出一份再删档，用来测试重新导入能否还原。</div>
     <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-reset-unhide" checked> 删档时同时恢复被隐藏的原文</label>
-      <label><input type="checkbox" id="v-reset-anchors" checked> 同时清空本聊天的 L0 锚点</label></div>
+      <label><input type="checkbox" id="v-reset-anchors" checked> 同时清空本聊天的 L0 锚点</label>
+      <label><input type="checkbox" id="v-reset-vectors" checked> 同时清空本聊天的向量缓存</label></div>
     <div class="v-actions"><button class="v-danger" data-action="reset">删档（清空本聊天记忆）</button></div>
   </div>`;
 }
@@ -362,7 +368,7 @@ function settingsHtml(): string {
     <div class="v-grid" style="margin-top:8px">
       <label class="v-field">embedding 端点<input data-s="recall.embedding.url" value="${attr(r.embedding.url)}"></label>
       <label class="v-field">embedding 模型<input data-s="recall.embedding.model" value="${attr(r.embedding.model)}"></label>
-      <label class="v-field">Key（留空复用柏宝书设置里的 key）<input data-s="recall.embedding.key" type="password" value="${attr(r.embedding.key)}"></label>
+      <label class="v-field">Key（可用逗号/分号/换行填多个，自动轮询；留空复用柏宝书设置里的 key）<input data-s="recall.embedding.key" type="password" value="${attr(r.embedding.key)}"></label>
       <label class="v-field">rerank 模型<input data-s="recall.rerank.model" value="${attr(r.rerank.model)}"></label>
       <label class="v-field">词法候选<input data-s="recall.lexicalTopK" type="number" value="${r.lexicalTopK}"></label>
       <label class="v-field">向量候选<input data-s="recall.denseTopK" type="number" value="${r.denseTopK}"></label>
@@ -375,6 +381,17 @@ function settingsHtml(): string {
     </div>
     <div class="v-row" style="margin-top:8px">${(['lexical', 'dense', 'rerank', 'entity', 'causal', 'budget'] as const).map(k =>
       `<label><input type="checkbox" data-s="recall.gates.${k}" ${r.gates[k] ? 'checked' : ''}> ${k}</label>`).join('')}</div>
+    <h3 style="margin-top:14px">原文证据层（词法/向量双路 + MMR 去冗余）</h3>
+    <div class="v-meta">事件卡是二手摘要，细节问到「原话怎么说」时靠这一层把窗口外原文片段附进召回。关闭向量时只跑词法，零外部调用；打开向量后共用同一份文档向量缓存，不额外发查询向量。</div>
+    <div class="v-row" style="margin-top:8px">${chk('recall.evidence.enabled', r.evidence.enabled, '启用原文证据层')}</div>
+    <div class="v-grid" style="margin-top:8px">
+      <label class="v-field">最多片段数<input data-s="recall.evidence.maxChunks" type="number" value="${r.evidence.maxChunks}"></label>
+      <label class="v-field">每片字数<input data-s="recall.evidence.chunkChars" type="number" value="${r.evidence.chunkChars}"></label>
+      <label class="v-field">字符预算<input data-s="recall.evidence.budgetChars" type="number" value="${r.evidence.budgetChars}"></label>
+      <label class="v-field">余弦门槛<input data-s="recall.evidence.minSimilarity" type="number" step="0.05" value="${r.evidence.minSimilarity}"></label>
+      <label class="v-field">MMR λ<input data-s="recall.evidence.lambda" type="number" step="0.05" value="${r.evidence.lambda}"></label>
+      <label class="v-field">向量化候选上限<input data-s="recall.evidence.maxCandidates" type="number" value="${r.evidence.maxCandidates}"></label>
+    </div>
     <div class="v-actions"><button data-action="save-settings">保存设置</button></div>
   </div>
   <div class="v-section"><h3>L0 逐楼锚点（免费 Qwen3-8B 场景卡，补细粒度召回）</h3>
@@ -384,6 +401,7 @@ function settingsHtml(): string {
       ${chk('anchors.autoAfterSummary', s.anchors.autoAfterSummary, '总结后自动补齐本批楼层')}
       ${chk('anchors.includeInRecall', s.anchors.includeInRecall, '召回时纳入逐楼场景卡')}
       ${chk('anchors.useVector', s.anchors.useVector, '锚点也跑向量关（需先开向量）')}
+      ${chk('anchors.diffusion', s.anchors.diffusion, 'PPR 图扩散（多跳叙事关联，需先开锚点向量）')}
     </div>
     <div class="v-grid" style="margin-top:8px">
       <label class="v-field">L0 端点 URL<input data-s="anchors.api.url" value="${attr(s.anchors.api.url)}"></label>
@@ -418,7 +436,9 @@ function debugHtml(): string {
     ${vaultRecallDebug.hits.map(h => `<tr><td>${esc(h.id)}</td><td>${h.score}</td><td>${esc(h.reason)}</td></tr>`).join('')}</table></div>
   <div class="v-section"><h3>逐楼锚点命中（${vaultRecallDebug.anchorHits.length}）</h3><table class="v-table"><tr><th>锚点</th><th>楼层</th></tr>
     ${vaultRecallDebug.anchorHits.map(h => `<tr><td>${esc(h.id)}</td><td>#${h.floor}</td></tr>`).join('')}</table>
-    ${vaultRecallDebug.anchorHits.length ? '' : '<div class="v-meta">本轮没有锚点达标。可到「数据管理」页生成/补齐锚点。</div>'}</div>`;
+    ${vaultRecallDebug.anchorHits.length ? '' : '<div class="v-meta">本轮没有锚点达标。可到「数据管理」页生成/补齐锚点。</div>'}</div>
+  <div class="v-section"><h3>原文片段命中（${vaultRecallDebug.evidenceHits.length}）</h3><table class="v-table"><tr><th>片段</th><th>分数</th><th>命中关卡</th></tr>
+    ${vaultRecallDebug.evidenceHits.map(h => `<tr><td>${esc(h.id)}</td><td>${h.score}</td><td>${esc(h.reason)}</td></tr>`).join('')}</table></div>`;
 }
 
 function bodyHtml(): string {
@@ -604,6 +624,13 @@ function bindPanelEvents(root: ShadowRoot): void {
         statusText = '已清空本聊天的逐楼锚点'; renderVaultPanel();
         break;
       }
+      case 'vector-clear': {
+        const chatId = getContext()?.getCurrentChatId?.() ?? '';
+        const n = await clearVaultKV(VECTOR_STORE, `${chatId}|`);
+        invalidateVaultRecallCache();
+        statusText = `已清空本聊天的 ${n} 条向量缓存（下次召回按指纹重新补算）`; renderVaultPanel();
+        break;
+      }
       case 'summarize': case 'summarize-to': {
         statusText = '开始总结…'; renderVaultPanel();
         const targetFloor = action === 'summarize-to' ? num(q<HTMLInputElement>(root, '#v-target')?.value) : undefined;
@@ -658,6 +685,8 @@ function bindPanelEvents(root: ShadowRoot): void {
         if (unhide) await showAllVaultHidden();
         const clearA = q<HTMLInputElement>(root, '#v-reset-anchors')?.checked !== false;
         if (clearA) await clearAnchorRecords(getContext()?.getCurrentChatId?.() ?? '');
+        const clearV = q<HTMLInputElement>(root, '#v-reset-vectors')?.checked !== false;
+        if (clearV) await clearVaultKV(VECTOR_STORE, `${getContext()?.getCurrentChatId?.() ?? ''}|`);
         invalidateVaultRecallCache();
         refreshVaultInjection();
         await refreshAnchorStats();

@@ -5,6 +5,7 @@
  */
 import { getContext } from '@/st/context';
 import { reactive, watch } from 'vue';
+import { pickApiKey } from './keys';
 
 export const VAULT_SETTINGS_KEY = 'baibai_book_vault';
 
@@ -65,6 +66,17 @@ export interface VaultSettings {
     minFloors: number;
     /** 结果缓存：同一轮重生成/翻页直接复用，省调用 */
     cache: boolean;
+    /** 原文证据层：窗口外原文按楼切块，词法/向量双路 + MMR 去冗余后附进召回 */
+    evidence: {
+      enabled: boolean;
+      maxChunks: number;
+      chunkChars: number;
+      budgetChars: number;
+      minSimilarity: number;
+      lambda: number;
+      /** 先按词法粗排，只对这么多候选算向量，避免首次开向量关时一次发几百个请求 */
+      maxCandidates: number;
+    };
   };
   /** L0 逐楼锚点：免费的 Qwen3-8B 场景卡，补事件卡召回粒度的不足 */
   anchors: {
@@ -75,6 +87,8 @@ export interface VaultSettings {
     includeInRecall: boolean;
     /** 锚点也跑向量关（默认关：词法 + 实体/行为扩散已够，且省调用） */
     useVector: boolean;
+    /** PPR 图扩散：从锚点关命中的场景沿实体/行为/地点/楼层关系多跳传播，需先开锚点向量 */
+    diffusion: boolean;
     api: VaultEndpoint;
     /** 并发请求数（多 key 或免费额度够用时可调高） */
     concurrency: number;
@@ -129,12 +143,14 @@ function defaults(): VaultSettings {
       recentWindow: 12,
       minFloors: 4,
       cache: true,
+      evidence: { enabled: true, maxChunks: 3, chunkChars: 600, budgetChars: 2200, minSimilarity: 0.45, lambda: 0.85, maxCandidates: 96 },
     },
     anchors: {
       enabled: true,
       autoAfterSummary: true,
       includeInRecall: true,
       useVector: false,
+      diffusion: true,
       api: { url: 'https://api.siliconflow.cn/v1', key: '', model: 'Qwen/Qwen3-8B', timeoutSec: 40 },
       concurrency: 3,
       maxFloorsPerRun: 60,
@@ -214,12 +230,22 @@ function normalize(raw: unknown): VaultSettings {
       recentWindow: Math.max(0, Math.floor(n(o.recall?.recentWindow, d.recall.recentWindow))),
       minFloors: Math.max(0, Math.floor(n(o.recall?.minFloors, d.recall.minFloors))),
       cache: b(o.recall?.cache, d.recall.cache),
+      evidence: {
+        enabled: b(o.recall?.evidence?.enabled, d.recall.evidence.enabled),
+        maxChunks: Math.max(1, Math.floor(n(o.recall?.evidence?.maxChunks, d.recall.evidence.maxChunks))),
+        chunkChars: Math.max(120, Math.floor(n(o.recall?.evidence?.chunkChars, d.recall.evidence.chunkChars))),
+        budgetChars: Math.max(200, Math.floor(n(o.recall?.evidence?.budgetChars, d.recall.evidence.budgetChars))),
+        minSimilarity: n(o.recall?.evidence?.minSimilarity, d.recall.evidence.minSimilarity),
+        lambda: Math.max(0, Math.min(1, n(o.recall?.evidence?.lambda, d.recall.evidence.lambda))),
+        maxCandidates: Math.max(1, Math.floor(n(o.recall?.evidence?.maxCandidates, d.recall.evidence.maxCandidates))),
+      },
     },
     anchors: {
       enabled: b(o.anchors?.enabled, d.anchors.enabled),
       autoAfterSummary: b(o.anchors?.autoAfterSummary, d.anchors.autoAfterSummary),
       includeInRecall: b(o.anchors?.includeInRecall, d.anchors.includeInRecall),
       useVector: b(o.anchors?.useVector, d.anchors.useVector),
+      diffusion: b(o.anchors?.diffusion, d.anchors.diffusion),
       api: {
         url: s(o.anchors?.api?.url, d.anchors.api.url),
         key: s(o.anchors?.api?.key, d.anchors.api.key),
@@ -270,7 +296,8 @@ export function effectiveEndpoint(role: 'embedding' | 'rerank'): VaultEndpoint &
   const ep = vaultSettings.recall[role];
   const bbs = getContext()?.extensionSettings?.baibai_book as Record<string, any> | undefined;
   const fallbackKey = typeof bbs?.vector?.embedding?.key === 'string' ? bbs.vector.embedding.key : '';
-  return { ...ep, key: ep.key || fallbackKey, retries: 1 };
+  // 支持逗号/分号/竖线/换行填多个 Key，每次请求轮换一个（免费额度下并发更稳）。
+  return { ...ep, key: pickApiKey(ep.key || fallbackKey), retries: 1 };
 }
 
 /**

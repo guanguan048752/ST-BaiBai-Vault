@@ -19,7 +19,7 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 然后刷新页面。也可以手动把本仓库整个目录放到
 `SillyTavern/public/scripts/extensions/third-party/ST-BaiBai-Vault/`。
 
-仓库根目录带 `manifest.json` 与已构建好的 `dist/index.js`（约 152 KB），装完即可用，无需自己编译。
+仓库根目录带 `manifest.json` 与已构建好的 `dist/index.js`（约 184 KB / gzip 71 KB），装完即可用，无需自己编译。
 入口在**顶栏「剧情总结」按钮**（另有输入框上方快捷按钮、魔杖菜单项，三处可在设置里各自开关）。
 
 与原版柏宝书共存时，两个扩展是不同目录、不同 `generate_interceptor` 全局函数、不同 `setExtensionPrompt` 槽、不同 `chat_metadata` / `extension_settings` key、不同 IndexedDB 库，互不覆盖；原版照常更新即可。
@@ -78,11 +78,26 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 
 默认 `useVector=false` 时事件卡与锚点都不发外部请求，只有本地词法/实体/因果/预算关卡；打开向量关后可再单独决定锚点要不要跑向量（默认不跑）。逐楼一次小模型调用是 L0 的固有代价，所以这一层**默认关闭自动补齐之外的任何自动行为**：没填 Key 就完全安静，填了 Key 且开启「总结后自动补齐」才跟随批量总结补本批楼层。
 
+### 关于召回增强（v2.3.0）
+
+**写入侧一个字没改**：总结请求仍然只有协议 + 已有总结 + 去标签的完整聊天记录；L0 场景卡只作召回索引，不当总结原料，也没有「没 L0 就回退发原文」这回事（本来发的就是原文）。这一版只把**读出侧**做厚：
+
+| 层 | 做了什么 | 默认 |
+|---|---|---|
+| 词法精度 | 停用词基线表（zh/ja/en）、人物别名→正名归一、可信实体整词加权、事件卡与锚点统一 BM25 | 一直开 |
+| 多 Key 轮询 | Key 输入框可用逗号/分号/竖线/换行填多个，embedding / rerank / L0 三处共用轮换 | 单 Key 时行为不变 |
+| PPR 图扩散 | 从锚点关命中的场景出发，沿 who / what / where / 楼层 / 语义通道多跳传播，再过余弦门；捞出「人物不重叠、字面不像但叙事连着」的旧场景 | 需先开「锚点也跑向量关」，另有独立开关 |
+| 原文证据层 | 窗口外原文按楼切块，词法 / 向量双路 + RRF 融合 + MMR 去冗余 + 楼层线索保护 + 字符预算，附 `[相关原文片段]` | 一直开；没开向量时只跑词法，零外部调用 |
+
+整轮召回**只发一次查询向量请求**：事件卡、锚点、图扩散、原文片段共用 `documentVectors()` 的私有库缓存（按 `chatId|id|正文指纹`），原文不变就不重复花额度。原文片段还先经过词法粗排，默认最多 96 个候选才进向量化，几千楼也不会一次发几百个请求；任何外部失败都只让那一层降级，不阻断生成。数据管理页新增「清空本聊天的向量缓存」，删档也可勾选一并清掉。
+
+召回调试页能看到全部关卡（①～Ⓛ）、命中详情、锚点命中与原文片段命中。上游借鉴范围与许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ---
 
 ## 代码结构
 
-**裁剪后的独立插件**：从原版 98 个源文件里只留下 24 个（含 2 个测试文件），删除 74 个原版源码、5 个未用的提示词文本、2 个针对原版引擎的断言脚本；`src/index.ts` 重写为纯 Vault 启动链。产物从 773 KB 降到约 152 KB（gzip 58 KB，含 L0 提示词与私有库代码；裁剪当版为 129 KB / gzip 49 KB），`dist/index.css` 也不再需要（面板样式在 shadow DOM 内自带）。
+**裁剪后的独立插件**：从原版 98 个源文件里只留下 24 个（含 2 个测试文件），删除 74 个原版源码、5 个未用的提示词文本、2 个针对原版引擎的断言脚本；`src/index.ts` 重写为纯 Vault 启动链。产物从 773 KB 降到约 184 KB（gzip 71 KB，含 L0 提示词、私有库代码与 29 KB 停用词表；v2.2.0 为 152 KB / gzip 58 KB，裁剪当版为 129 KB / gzip 49 KB），`dist/index.css` 也不再需要（面板样式在 shadow DOM 内自带）。
 
 保留的原版**底层工具**（不注册任何原版功能）：`api/client.ts`（OpenAI 兼容请求 / 主 API 代理）、`api/settings.ts`（渠道类型与向量模型解析）、`memory/json.ts`、`memory/timeTag.ts`（去思维链）、`memory/types.ts`、`memory/imageTag.ts`、`memory/vector/depth.ts`、`memory/vector/embed.ts`、`st/context.ts`、`st/toast.ts`、`globals.d.ts`。它们的 `hydrateSettings` / `persist` / 公共 API 注册都不会被调用。
 
@@ -97,15 +112,17 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 | `prompt.ts` | 固定输出协议，地点全量盘点 / 关键信物从严 / 有向关系 / 主角弧光 |
 | `parse.ts` | 严格校验与来源楼层规范化、物品与关系过滤 |
 | `engine.ts` | 手动批量总结、干净的 messages、重试 / 取消 / 回退 |
-| `recall.ts` | 多关卡召回（事件卡关 + L0 锚点关）、向量缓存共用私有库 |
+| `recall.ts` | 多关卡召回编排（事件卡关 + L0 锚点关 + 图扩散 + 原文证据层）、查询向量只发一次、文档向量共享缓存 |
 | `inject.ts` | 记忆简报组装与 `setExtensionPrompt` |
 | `ui.ts` | 三个入口 + shadow DOM 面板（可增删改）、时间线关键词、数据管理页、召回调试 |
 | `hide.ts` | 按 cursor 自动隐藏已总结原文（`/hide` `/unhide` + 私有标记）、全部显示 |
 | `anchors.ts` | L0 逐楼场景卡：协议/解析、增量指纹、并发生成与取消、私有库读写、锚点召回关卡、导入导出 |
-| `idb.ts` / `text.ts` | 私有 IndexedDB（向量缓存 + 锚点）与共用分词 |
-| `vault.test.ts` / `vault-v2.test.ts` / `vault-v3.test.ts` | 切片、来源楼层、导入导出还原、召回关卡、有向关系、物品收紧、隐藏规划、删档重新导入、L0 协议与增量、锚点关卡、包携带锚点等测试 |
+| `idb.ts` / `text.ts` | 私有 IndexedDB（向量缓存 + 锚点）、前缀清空与共用分词 |
+| `lexical.ts` / `vendor/stopwords.ts` | 停用词/别名归一/可信实体表、统一 BM25；上游停用词基线表原样复制 |
+| `keys.ts` / `diffusion.ts` / `evidence.ts` | 多 Key 轮询、PPR 图扩散、原文分块 + MMR 证据选择 |
+| `vault*.test.ts`（4 个） | 切片、来源楼层、导入导出还原、召回关卡、有向关系、物品收紧、隐藏规划、删档重新导入、L0 协议与增量、锚点关卡、包携带锚点、词法层、图扩散、原文证据层等测试 |
 
-验证：`vue-tsc --noEmit` 通过，`vite build` 通过，**47 个单测 + 12 条向量深度断言全通过**（原版的 243 个单测随其源码一起裁掉，不再适用）。
+验证：`vue-tsc --noEmit` 通过，`vite build` 通过，**58 个单测 + 12 条向量深度断言全通过**（原版的 243 个单测随其源码一起裁掉，不再适用）。
 尚未在真实 SillyTavern 里做过端到端验证，首次使用建议先小范围「按截止楼总结」看请求与卡片格式，再开向量关。
 
 ---

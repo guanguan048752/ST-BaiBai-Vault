@@ -93,6 +93,13 @@ export async function listVaultKV<T>(store: StoreName, prefix: string): Promise<
   });
 }
 
+/** 按前缀清空某个 store（本聊天的向量缓存 / 锚点），返回删掉的条数。 */
+export async function clearVaultKV(store: StoreName, prefix: string): Promise<number> {
+  const rows = await listVaultKV(store, prefix);
+  for (const { key } of rows) await deleteVaultKV(store, key);
+  return rows.length;
+}
+
 /** FNV-1a：给正文/文档算短指纹，用来判断「原文变了，锚点要重新提取」。 */
 export function vaultHash(text: string): string {
   let h = 0x811c9dc5;

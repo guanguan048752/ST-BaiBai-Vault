@@ -19,7 +19,8 @@ import type { STMessage } from '@/st/context';
 import { cleanForSummary } from './slice';
 import { effectiveEndpoint, vaultSettings, type VaultEndpoint } from './settings';
 import { listVaultKV, putVaultKV, deleteVaultKV, ANCHOR_STORE, vaultHash } from './idb';
-import { tokenize } from './text';
+import { pickApiKey } from './keys';
+import { bm25Scores } from './lexical';
 import type { VaultAnchor } from './types';
 
 const L0_MIN_SCENE_LENGTH = 15;
@@ -221,31 +222,9 @@ export function anchorDoc(a: VaultAnchor): string {
   return [a.scene, a.where, ...a.edges.flatMap(e => [e.s, e.t, e.r])].filter(Boolean).join(' ');
 }
 
-/** 锚点词法关：BM25（与事件卡同口径，但语料是逐楼场景卡）。 */
+/** 锚点词法关：与事件卡共用 lexical.ts 的停用词/别名归一/实体加权 BM25。 */
 export function scoreAnchorLexical(anchors: VaultAnchor[], queryTerms: string[]): Map<string, number> {
-  const docs = anchors.map(a => tokenize(anchorDoc(a)));
-  const df = new Map<string, number>();
-  for (const t of new Set(queryTerms)) {
-    let n = 0;
-    for (const d of docs) if (d.includes(t)) n++;
-    df.set(t, n);
-  }
-  const N = Math.max(1, docs.length);
-  const avg = docs.reduce((s, d) => s + d.length, 0) / N || 1;
-  const out = new Map<string, number>();
-  anchors.forEach((a, i) => {
-    const d = docs[i];
-    const tf = new Map<string, number>();
-    for (const t of d) tf.set(t, (tf.get(t) ?? 0) + 1);
-    let score = 0;
-    for (const [t, n] of df) {
-      const f = tf.get(t) ?? 0;
-      if (!f) continue;
-      score += Math.log(1 + (N - n + 0.5) / (n + 0.5)) * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * d.length / avg));
-    }
-    if (score > 0) out.set(a.id, score);
-  });
-  return out;
+  return bm25Scores(anchors.map(a => ({ id: a.id, text: anchorDoc(a) })), queryTerms);
 }
 
 export interface AnchorQuery { text: string; terms: string[]; people: string[]; places: string[]; things: string[] }
@@ -393,7 +372,7 @@ export async function anchorStats(chatId: string, chat: STMessage[]): Promise<{ 
 /** L0 key 留空时依次复用锚点/向量设置里已填的 key，用户不必填三遍。 */
 export function anchorEndpoint(): VaultEndpoint & { retries: number } {
   const ep = vaultSettings.anchors.api;
-  return { ...ep, key: ep.key || effectiveEndpoint('embedding').key, retries: L0_MAX_ATTEMPTS };
+  return { ...ep, key: pickApiKey(ep.key || effectiveEndpoint('embedding').key), retries: L0_MAX_ATTEMPTS };
 }
 
 function endpointUrl(url: string): string {
