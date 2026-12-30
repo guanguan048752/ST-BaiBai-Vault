@@ -1,0 +1,13 @@
+{
+  "display_name": "柏宝书 · 事件卡剧情总结",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "dist/index.js?ver=2.0.0",
+  "generate_interceptor": "bbs_generateInterceptor",
+  "author": "柏柏（底层） / 事件卡总结思路来自 SillyTavern-MemoryVault",
+  "version": "2.0.0",
+  "homePage": "https://github.com/guanguan048752/ST-BaiBai-Vault",
+  "auto_update": false,
+  "minimum_client_version": "1.12.13"
+}

@@ -1,0 +1,225 @@
+/**
+ * Vault 模式的设置：沿用柏宝书「设置进 extension_settings 并跨设备同步」的底层约定，
+ * 但用独立 key（baibai_book_vault），不改动原版 apiSettings 的任何字段，
+ * 因此原引擎的设置页、hydrate 时序、迁移逻辑完全不受影响。
+ */
+import { getContext } from '@/st/context';
+import { apiSettings } from '@/api/settings';
+import { reactive, watch } from 'vue';
+
+export const VAULT_SETTINGS_KEY = 'baibai_book_vault';
+
+export interface VaultEndpoint {
+  url: string;
+  key: string;
+  model: string;
+  timeoutSec: number;
+}
+
+export interface VaultSettings {
+  /** 事件卡引擎总开关；开启后原版逐楼自动摘要停止，注入/召回改由 Vault 接管 */
+  enabled: boolean;
+  /** 总结请求：跟随主 API / 独立 OpenAI 兼容端点（与柏宝书副 API 渠道同构） */
+  request: {
+    followMain: boolean;
+    url: string;
+    key: string;
+    model: string;
+    maxTokens: number;
+    temperature: number;
+    retries: number;
+  };
+  /** 批次：一次最多总结多少楼 / 多少字 / 末尾延迟几楼不总结 */
+  batch: { maxFloors: number; maxChars: number; delayFloors: number };
+  /** 常态记忆注入 */
+  injection: {
+    enabled: boolean;
+    depth: number;
+    maxRecentEvents: number;
+    includeCharacters: boolean;
+    includeRelations: boolean;
+    includeArcs: boolean;
+    includeWorld: boolean;
+    wrapperHead: string;
+    wrapperTail: string;
+  };
+  /** 多关卡召回。两个端点默认硅基流动的免费模型（bge-m3 / bge-reranker-v2-m3） */
+  recall: {
+    enabled: boolean;
+    /** 关掉向量关时全流程零外部调用，只跑本地词法/实体/时间关卡 */
+    useVector: boolean;
+    embedding: VaultEndpoint;
+    rerank: VaultEndpoint;
+    /** 各关卡开关，便于逐关排查 */
+    gates: { lexical: boolean; dense: boolean; rerank: boolean; entity: boolean; causal: boolean; budget: boolean };
+    lexicalTopK: number;
+    denseTopK: number;
+    denseThreshold: number;
+    rerankThreshold: number;
+    finalCount: number;
+    /** 注入文本预算（字符），超出按得分截断 */
+    budgetChars: number;
+    /** 最近多少楼算「窗口内」，只召回窗口外的旧记忆 */
+    recentWindow: number;
+    /** 未总结楼层少于此值时跳过召回 */
+    minFloors: number;
+    /** 结果缓存：同一轮重生成/翻页直接复用，省调用 */
+    cache: boolean;
+  };
+  /** 提示词可编辑：协议主体在 prompt.ts，这里允许覆盖写作风格与附加要求 */
+  prompts: { style: string; extra: string };
+  ui: { showTopBar: boolean; showQuickReply: boolean; showMenu: boolean };
+}
+
+function defaults(): VaultSettings {
+  return {
+    enabled: true,
+    request: { followMain: true, url: 'https://api.siliconflow.cn/v1', key: '', model: '', maxTokens: 8192, temperature: 0.3, retries: 1 },
+    batch: { maxFloors: 100, maxChars: 60000, delayFloors: 0 },
+    injection: {
+      enabled: true,
+      depth: 2,
+      maxRecentEvents: 12,
+      includeCharacters: true,
+      includeRelations: true,
+      includeArcs: true,
+      includeWorld: true,
+      wrapperHead: '以下是脑海里的记忆：剧情中已确立的事实与关系发展，优先于初始设定中的旧状态。',
+      wrapperTail: '请内化这些记忆，自然地记住它们，并结合当前剧情理解事件距今多久。',
+    },
+    recall: {
+      enabled: true,
+      useVector: false,
+      embedding: { url: 'https://api.siliconflow.cn/v1', key: '', model: 'BAAI/bge-m3', timeoutSec: 20 },
+      rerank: { url: 'https://api.siliconflow.cn/v1', key: '', model: 'BAAI/bge-reranker-v2-m3', timeoutSec: 20 },
+      gates: { lexical: true, dense: true, rerank: true, entity: true, causal: true, budget: true },
+      lexicalTopK: 40,
+      denseTopK: 24,
+      denseThreshold: 0.35,
+      rerankThreshold: 0.2,
+      finalCount: 8,
+      budgetChars: 6000,
+      recentWindow: 12,
+      minFloors: 4,
+      cache: true,
+    },
+    prompts: { style: '', extra: '' },
+    ui: { showTopBar: true, showQuickReply: false, showMenu: true },
+  };
+}
+
+/** 与服务端回灌值合并：逐层补默认值，坏类型一律回落，避免旧包/手改把设置污染成 undefined。 */
+function normalize(raw: unknown): VaultSettings {
+  const d = defaults();
+  const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, any>;
+  const s = (x: unknown, fallback: string) => (typeof x === 'string' ? x : fallback);
+  const n = (x: unknown, fallback: number) => (typeof x === 'number' && Number.isFinite(x) ? x : fallback);
+  const b = (x: unknown, fallback: boolean) => (typeof x === 'boolean' ? x : fallback);
+  return {
+    enabled: b(o.enabled, d.enabled),
+    request: {
+      followMain: b(o.request?.followMain, d.request.followMain),
+      url: s(o.request?.url, d.request.url),
+      key: s(o.request?.key, d.request.key),
+      model: s(o.request?.model, d.request.model),
+      maxTokens: n(o.request?.maxTokens, d.request.maxTokens),
+      temperature: n(o.request?.temperature, d.request.temperature),
+      retries: n(o.request?.retries, d.request.retries),
+    },
+    batch: {
+      maxFloors: Math.max(1, Math.floor(n(o.batch?.maxFloors, d.batch.maxFloors))),
+      maxChars: Math.max(1000, Math.floor(n(o.batch?.maxChars, d.batch.maxChars))),
+      delayFloors: Math.max(0, Math.floor(n(o.batch?.delayFloors, d.batch.delayFloors))),
+    },
+    injection: {
+      enabled: b(o.injection?.enabled, d.injection.enabled),
+      depth: Math.max(0, Math.floor(n(o.injection?.depth, d.injection.depth))),
+      maxRecentEvents: Math.max(0, Math.floor(n(o.injection?.maxRecentEvents, d.injection.maxRecentEvents))),
+      includeCharacters: b(o.injection?.includeCharacters, d.injection.includeCharacters),
+      includeRelations: b(o.injection?.includeRelations, d.injection.includeRelations),
+      includeArcs: b(o.injection?.includeArcs, d.injection.includeArcs),
+      includeWorld: b(o.injection?.includeWorld, d.injection.includeWorld),
+      wrapperHead: s(o.injection?.wrapperHead, d.injection.wrapperHead),
+      wrapperTail: s(o.injection?.wrapperTail, d.injection.wrapperTail),
+    },
+    recall: {
+      enabled: b(o.recall?.enabled, d.recall.enabled),
+      useVector: b(o.recall?.useVector, d.recall.useVector),
+      embedding: {
+        url: s(o.recall?.embedding?.url, d.recall.embedding.url),
+        key: s(o.recall?.embedding?.key, d.recall.embedding.key),
+        model: s(o.recall?.embedding?.model, d.recall.embedding.model),
+        timeoutSec: Math.max(1, n(o.recall?.embedding?.timeoutSec, d.recall.embedding.timeoutSec)),
+      },
+      rerank: {
+        url: s(o.recall?.rerank?.url, d.recall.rerank.url),
+        key: s(o.recall?.rerank?.key, d.recall.rerank.key),
+        model: s(o.recall?.rerank?.model, d.recall.rerank.model),
+        timeoutSec: Math.max(1, n(o.recall?.rerank?.timeoutSec, d.recall.rerank.timeoutSec)),
+      },
+      gates: {
+        lexical: b(o.recall?.gates?.lexical, d.recall.gates.lexical),
+        dense: b(o.recall?.gates?.dense, d.recall.gates.dense),
+        rerank: b(o.recall?.gates?.rerank, d.recall.gates.rerank),
+        entity: b(o.recall?.gates?.entity, d.recall.gates.entity),
+        causal: b(o.recall?.gates?.causal, d.recall.gates.causal),
+        budget: b(o.recall?.gates?.budget, d.recall.gates.budget),
+      },
+      lexicalTopK: Math.max(1, Math.floor(n(o.recall?.lexicalTopK, d.recall.lexicalTopK))),
+      denseTopK: Math.max(1, Math.floor(n(o.recall?.denseTopK, d.recall.denseTopK))),
+      denseThreshold: n(o.recall?.denseThreshold, d.recall.denseThreshold),
+      rerankThreshold: n(o.recall?.rerankThreshold, d.recall.rerankThreshold),
+      finalCount: Math.max(1, Math.floor(n(o.recall?.finalCount, d.recall.finalCount))),
+      budgetChars: Math.max(500, Math.floor(n(o.recall?.budgetChars, d.recall.budgetChars))),
+      recentWindow: Math.max(0, Math.floor(n(o.recall?.recentWindow, d.recall.recentWindow))),
+      minFloors: Math.max(0, Math.floor(n(o.recall?.minFloors, d.recall.minFloors))),
+      cache: b(o.recall?.cache, d.recall.cache),
+    },
+    prompts: { style: s(o.prompts?.style, ''), extra: s(o.prompts?.extra, '') },
+    ui: {
+      showTopBar: b(o.ui?.showTopBar, d.ui.showTopBar),
+      showQuickReply: b(o.ui?.showQuickReply, d.ui.showQuickReply),
+      showMenu: b(o.ui?.showMenu, d.ui.showMenu),
+    },
+  };
+}
+
+export const vaultSettings = reactive<VaultSettings>(defaults());
+
+/** ST 就绪后回灌服务端设置；必须在 hydrateSettings() 之后调用，否则默认值会覆盖服务器真值。 */
+export function hydrateVaultSettings(): void {
+  const raw = getContext()?.extensionSettings?.[VAULT_SETTINGS_KEY];
+  Object.assign(vaultSettings, normalize(raw));
+  // 单一 watch：任何深层改动经防抖落盘，与柏宝书设置页的跨设备同步同一机制。
+  watch(
+    vaultSettings,
+    () => {
+      const ctx = getContext();
+      if (!ctx?.extensionSettings) return;
+      ctx.extensionSettings[VAULT_SETTINGS_KEY] = JSON.parse(JSON.stringify(vaultSettings));
+      ctx.saveSettingsDebounced?.();
+    },
+    { deep: true },
+  );
+}
+
+/** 向量 key 留空时复用柏宝书设置页已填的硅基流动 key，省得用户填两遍。 */
+export function effectiveEndpoint(role: 'embedding' | 'rerank'): VaultEndpoint & { retries: number } {
+  const ep = vaultSettings.recall[role];
+  const fallbackKey = apiSettings.vector.embedding.key || '';
+  return { ...ep, key: ep.key || fallbackKey, retries: 1 };
+}
+
+/**
+ * 引擎接管标志：只有启动链跑过 bindVaultUI 才算「事件卡模式已装载」。
+ * 这样原版引擎的单元测试（不跑启动链）仍按老行为运行，不会被模块级默认开关意外改道；
+ * 真实运行里启动链一定先执行，接管语义不变。
+ */
+let vaultBooted = false;
+export function markVaultBooted(): void { vaultBooted = true; }
+export function vaultEngineActive(): boolean { return vaultBooted && !!vaultSettings.enabled; }
+
+/** Vault 模式是否接管当前聊天（已装载 + 总开关 + 已进入聊天）。 */
+export function vaultMode(): boolean {
+  return vaultEngineActive() && !!getContext()?.getCurrentChatId?.();
+}

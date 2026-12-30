@@ -1,0 +1,427 @@
+/**
+ * 多关卡召回：一关一关筛信息，最后只把真正相关的旧事件卡递给主模型。
+ *
+ * 关卡顺序（对齐事件卡总结的召回分层思路，但跑在柏宝书的稳定底层上）：
+ *  ① 门槛关   ② 查询构造关  ③ 词法关(BM25 本地)  ④ 向量关(bge-m3 免费)
+ *  ⑤ 精排关(bge-reranker-v2-m3 免费)  ⑥ 实体/关系扩散关
+ *  ⑦ 因果与相邻时间关  ⑧ 预算去重关  ⑨ 注入关
+ *
+ * 默认 useVector=false：全流程零外部调用，只用本地词法/实体/因果关卡。
+ * 打开后走硅基流动的免费 embedding + rerank；向量存 IndexedDB（不撑大 chat 文件）。
+ * 任何外部失败都静默降级到前一关的结果，绝不阻断生成。
+ */
+import { reactive } from 'vue';
+import { getContext } from '@/st/context';
+import { fetchWithTimeoutRetry } from '@/memory/vector/embed';
+import { cleanForSummary } from './slice';
+import { setVaultRecallText, formatRecallLine } from './inject';
+import { vaultSettings, vaultMode, effectiveEndpoint } from './settings';
+import { vaultData } from './store';
+import type { VaultData, VaultEvent } from './types';
+
+export interface RecallGate {
+  name: string;
+  /** 进入本关 / 通过本关的条数 */
+  input: number;
+  output: number;
+  note?: string;
+}
+
+export const vaultRecallDebug = reactive({
+  status: '未运行',
+  gates: [] as RecallGate[],
+  hits: [] as Array<{ id: string; score: number; reason: string }>,
+  lastRunAt: 0,
+});
+
+/* ============ 纯函数：可测试的关卡 ============ */
+
+/** 中文二元切分 + 英文/数字词。不引入分词 WASM，短文本记忆足够且零依赖。 */
+export function tokenize(text: string): string[] {
+  const s = String(text ?? '').toLowerCase();
+  const out: string[] = [];
+  const chunks = s.match(/[\u4e00-\u9fff]+|[a-z0-9_]+/gu) ?? [];
+  for (const c of chunks) {
+    if (/^[a-z0-9_]+$/.test(c)) { if (c.length > 1) out.push(c); continue; }
+    for (let i = 0; i < c.length; i++) {
+      out.push(c[i]);
+      if (i + 1 < c.length) out.push(c.slice(i, i + 2));
+    }
+  }
+  return out;
+}
+
+/** 事件的检索文本：标题 + 概要（去掉来源标记）+ 参与人 + 记忆用途。 */
+export function eventDoc(e: VaultEvent): string {
+  return [e.title, e.summary.replace(/[（(]\s*#\d+(?:\s*[-、,，]\s*#?\d+)*\s*[)）]\s*$/u, ''),
+    e.participants.join('、'), e.memoryRole, e.timeLabel].filter(Boolean).join(' ');
+}
+
+/** 词法关：BM25 打分（idf 由全体事件卡统计），返回 eventId → 分数。 */
+export function scoreLexical(events: VaultEvent[], queryTerms: string[]): Map<string, number> {
+  const docs = events.map(e => tokenize(eventDoc(e)));
+  const df = new Map<string, number>();
+  for (const t of new Set(queryTerms)) {
+    let n = 0;
+    for (const d of docs) if (d.includes(t)) n++;
+    df.set(t, n);
+  }
+  const N = Math.max(1, docs.length);
+  const avg = docs.reduce((s, d) => s + d.length, 0) / N || 1;
+  const out = new Map<string, number>();
+  events.forEach((e, i) => {
+    const d = docs[i];
+    const tf = new Map<string, number>();
+    for (const t of d) tf.set(t, (tf.get(t) ?? 0) + 1);
+    let score = 0;
+    for (const [t, n] of df) {
+      const f = tf.get(t) ?? 0;
+      if (!f) continue;
+      const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
+      score += idf * (f * 2.2) / (f + 1.2 * (0.25 + 0.75 * d.length / avg));
+    }
+    if (score > 0) out.set(e.id, score);
+  });
+  return out;
+}
+
+/** 查询构造关：用最近窗口的正文 + 结构化台账生成 focus 词。纯本地，不花调用额度。 */
+export function buildQuery(data: VaultData, recentText: string): { text: string; terms: string[]; people: string[]; places: string[]; things: string[] } {
+  const names = data.characters.map(c => c.name).filter(n => n.length >= 2);
+  const places = data.locations.map(l => l.name);
+  const things = data.items.map(it => it.name);
+  const people = names.filter(n => recentText.includes(n));
+  const hitPlaces = places.filter(n => recentText.includes(n));
+  const hitThings = things.filter(n => recentText.includes(n));
+  const tags = data.keywords.map(k => k.text).filter(t => recentText.includes(t));
+  const tail = recentText.slice(-1200);
+  // 查询文本带上命中台账里的人/地/物，比只用最近正文更容易召回到「提起旧事」的那张卡。
+  const text = [tail, ...people, ...hitPlaces, ...hitThings, ...tags].filter(Boolean).join('\n');
+  return { text, terms: [...new Set(tokenize(text))], people, places: hitPlaces, things: hitThings };
+}
+
+export interface GatePlanOptions {
+  lexicalTopK: number;
+  denseTopK: number;
+  denseThreshold: number;
+  rerankThreshold: number;
+  finalCount: number;
+  gates: { lexical: boolean; dense: boolean; rerank: boolean; entity: boolean; causal: boolean; budget: boolean };
+}
+
+export interface Candidate {
+  id: string;
+  score: number;
+  reason: string[];
+}
+
+/**
+ * 关卡编排（纯函数）：把各关算好的分数合成为最终入选集合。
+ * 分数先按关卡归一化再加权融合，避免 BM25 的绝对量级压过余弦相似度。
+ */
+export function planVaultRecall(
+  data: VaultData,
+  query: ReturnType<typeof buildQuery>,
+  lexical: Map<string, number>,
+  dense: Map<string, number>,
+  rerank: Map<string, number>,
+  cfg: GatePlanOptions,
+  budgetChars: number,
+  windowFrom: number,
+): { selected: VaultEvent[]; gates: RecallGate[]; candidates: Candidate[] } {
+  const byId = new Map(data.events.map(e => [e.id, e]));
+  // 门槛关：只召回窗口外的旧记忆（窗口内的正文主模型已经看得到）。
+  const pool = data.events.filter(e => e.sourceFloors[1] < windowFrom);
+  const gates: RecallGate[] = [{ name: '① 门槛：窗口外旧事件', input: data.events.length, output: pool.length }];
+
+  const normalize = (m: Map<string, number>) => {
+    const vals = pool.map(e => m.get(e.id) ?? 0);
+    const max = Math.max(0.000001, ...vals);
+    return new Map(pool.map(e => [e.id, (m.get(e.id) ?? 0) / max]));
+  };
+  const lex = normalize(lexical);
+  const den = normalize(dense);
+  const rr = normalize(rerank);
+  const scores = new Map<string, Candidate>();
+  const add = (id: string, score: number, reason: string) => {
+    if (!byId.has(id)) return;
+    const c = scores.get(id) ?? { id, score: 0, reason: [] };
+    c.score += score;
+    if (!c.reason.includes(reason)) c.reason.push(reason);
+    scores.set(id, c);
+  };
+
+  // ③ 词法关：BM25 topK
+  const lexTop = cfg.gates.lexical
+    ? [...lex.entries()].filter(([, s]) => s > 0).sort((a, b) => b[1] - a[1]).slice(0, cfg.lexicalTopK)
+    : [];
+  for (const [id, s] of lexTop) add(id, s * 1.0, '词法');
+  gates.push({ name: '③ 词法 BM25', input: pool.length, output: lexTop.length, note: `topK=${cfg.lexicalTopK}` });
+
+  // ④ 向量关：余弦相似度必须过阈值
+  const denseTop = cfg.gates.dense
+    ? [...den.entries()]
+      .filter(([id]) => (dense.get(id) ?? 0) >= cfg.denseThreshold)
+      .sort((a, b) => b[1] - a[1]).slice(0, cfg.denseTopK)
+    : [];
+  for (const [id, s] of denseTop) add(id, s * 1.4, '向量');
+  gates.push({ name: '④ 向量 bge-m3', input: lexTop.length, output: denseTop.length, note: `阈值 ${cfg.denseThreshold}` });
+
+  // ⑤ 精排关：rerank 分数加权，低于阈值只保留原有分数
+  const rrTop = cfg.gates.rerank
+    ? [...rr.entries()].filter(([id, s]) => s > 0 && (rerank.get(id) ?? 0) >= cfg.rerankThreshold)
+    : [];
+  for (const [id, s] of rrTop) add(id, s * 1.6, '精排');
+  gates.push({ name: '⑤ 精排 reranker', input: Math.max(lexTop.length, denseTop.length), output: rrTop.length, note: `阈值 ${cfg.rerankThreshold}` });
+
+  // ⑥ 实体/关系扩散关：命中事件里的人物 → 同一人物/关系网邻域的其它事件
+  let spread = 0;
+  if (cfg.gates.entity) {
+    const seedPeople = new Set<string>();
+    for (const c of scores.values()) for (const p of byId.get(c.id)?.participants ?? []) seedPeople.add(p);
+    for (const r of data.relations) {
+      if (seedPeople.has(r.a)) seedPeople.add(r.b);
+      if (seedPeople.has(r.b)) seedPeople.add(r.a);
+    }
+    for (const e of pool) {
+      if (scores.has(e.id)) continue;
+      const hit = e.participants.some(p => seedPeople.has(p)) || query.places.some(p => eventDoc(e).includes(p)) || query.things.some(t => eventDoc(e).includes(t));
+      if (hit) { add(e.id, 0.45, '实体扩散'); spread++; }
+    }
+  }
+  gates.push({ name: '⑥ 实体/关系扩散', input: scores.size, output: spread });
+
+  // ⑦ 因果与相邻时间关：把已入选事件的直接前因、以及来源范围紧邻的事件补进来
+  let linked = 0;
+  if (cfg.gates.causal) {
+    const seeds = [...scores.keys()];
+    for (const id of seeds) {
+      const e = byId.get(id);
+      if (!e) continue;
+      for (const cause of e.causedBy) {
+        const c = byId.get(cause);
+        if (c && c.sourceFloors[1] < windowFrom) { add(cause, 0.35, '因果前因'); linked++; }
+      }
+    }
+    const floors = new Set(seeds.flatMap(id => { const e = byId.get(id); return e ? [e.sourceFloors[0], e.sourceFloors[1]] : []; }));
+    for (const e of pool) {
+      if (scores.has(e.id)) continue;
+      if ([...floors].some(f => Math.abs(f - e.sourceFloors[0]) <= 1 || Math.abs(f - e.sourceFloors[1]) <= 1)) {
+        add(e.id, 0.25, '相邻时间'); linked++;
+      }
+    }
+  }
+  gates.push({ name: '⑦ 因果/相邻时间', input: scores.size, output: linked });
+
+  // ⑧ 预算去重关：得分降序、条数上限、字符预算
+  const ranked = [...scores.values()].sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  const selected: VaultEvent[] = [];
+  let used = 0;
+  for (const c of ranked) {
+    if (cfg.gates.budget && selected.length >= cfg.finalCount) break;
+    const e = byId.get(c.id)!;
+    const cost = formatRecallLine(e).length + 1;
+    if (cfg.gates.budget && used + cost > budgetChars) continue;
+    selected.push(e);
+    used += cost;
+  }
+  selected.sort((a, b) => a.sourceFloors[0] - b.sourceFloors[0]);
+  gates.push({ name: '⑧ 预算/去重', input: ranked.length, output: selected.length, note: `${used}/${budgetChars} 字` });
+  return { selected, gates, candidates: ranked };
+}
+
+/* ============ 运行时：外部调用与编排 ============ */
+
+/** 向量缓存：IndexedDB，按 chatId|eventId|docHash 存 float32，避免 chat 文件膨胀。 */
+const DB_NAME = 'baibai_vault_vectors';
+const STORE = 'vectors';
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+const memoryFallback = new Map<string, number[]>();
+
+function openDb(): Promise<IDBDatabase | null> {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise(resolve => {
+    try {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+  return dbPromise;
+}
+async function getVec(key: string): Promise<number[] | null> {
+  if (memoryFallback.has(key)) return memoryFallback.get(key)!;
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise(resolve => {
+    try {
+      const r = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
+      r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result as number[] : null);
+      r.onerror = () => resolve(null);
+    } catch { resolve(null); }
+  });
+}
+async function putVec(key: string, vec: number[]): Promise<void> {
+  memoryFallback.set(key, vec);
+  const db = await openDb();
+  if (!db) return;
+  try { db.transaction(STORE, 'readwrite').objectStore(STORE).put(vec, key); } catch { /* 配额满:内存兜底 */ }
+}
+
+function docHash(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16);
+}
+
+function endpointUrl(ep: { url: string }, suffix: string): string {
+  return `${ep.url.replace(/\/+$/, '').replace(/\/(embeddings|rerank|chat\/completions)$/i, '')}/${suffix}`;
+}
+
+async function postJson(url: string, key: string, body: unknown, timeoutSec: number, signal?: AbortSignal): Promise<any> {
+  const resp = await fetchWithTimeoutRetry(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
+  }, { timeoutSec, retries: 1, label: 'Vault 向量', externalSignal: signal });
+  if (!resp.ok) throw new Error(`向量接口 ${resp.status}: ${(await resp.text().catch(() => '')).slice(0, 200)}`);
+  return resp.json();
+}
+
+async function embedTexts(texts: string[], signal?: AbortSignal): Promise<number[][]> {
+  const ep = effectiveEndpoint('embedding');
+  const data = await postJson(endpointUrl(ep, 'embeddings'), ep.key, { model: ep.model, input: texts }, ep.timeoutSec, signal);
+  if (!Array.isArray(data?.data)) throw new Error('embedding 返回缺少 data');
+  return data.data.slice().sort((a: any, b: any) => (a.index ?? 0) - (b.index ?? 0)).map((d: any) => d.embedding as number[]);
+}
+
+function cosine(a: number[], b: number[]): number {
+  if (a.length !== b.length || !a.length) return 0;
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+  return na && nb ? dot / Math.sqrt(na * nb) : 0;
+}
+
+async function denseScores(query: string, events: VaultEvent[], signal?: AbortSignal): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!events.length || !query.trim()) return out;
+  const chatId = getContext()?.getCurrentChatId?.() ?? '';
+  const docs = events.map(eventDoc);
+  const keys = events.map((e, i) => `${chatId}|${e.id}|${docHash(docs[i])}`);
+  const cached: Array<number[] | null> = [];
+  for (const k of keys) cached.push(await getVec(k));
+  const missingIdx = docs.map((_d, i) => i).filter(i => !cached[i]);
+  // 查询向量单独一次，文档按 30 条一批（多数 embedding 端点的批量上限），命中缓存的文档不重复花额度。
+  const qv = (await embedTexts([query], signal))[0];
+  if (!qv?.length) throw new Error('embedding 返回空查询向量');
+  for (let s = 0; s < missingIdx.length; s += 30) {
+    const group = missingIdx.slice(s, s + 30);
+    const vecs = await embedTexts(group.map(i => docs[i]), signal);
+    if (vecs.length !== group.length) throw new Error('embedding 返回条数不符');
+    group.forEach((i, k) => { cached[i] = vecs[k]; void putVec(keys[i], vecs[k]); });
+  }
+  for (let i = 0; i < events.length; i++) {
+    const v = cached[i];
+    if (v) out.set(events[i].id, cosine(qv, v));
+  }
+  return out;
+}
+
+async function rerankScores(query: string, events: VaultEvent[], signal?: AbortSignal): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (!events.length) return out;
+  const ep = effectiveEndpoint('rerank');
+  const docs = events.map(eventDoc);
+  const data = await postJson(endpointUrl(ep, 'rerank'), ep.key,
+    { model: ep.model, query, documents: docs, top_n: Math.min(docs.length, 30) }, ep.timeoutSec, signal);
+  const results = Array.isArray(data?.results) ? data.results : [];
+  for (const r of results) {
+    const idx = Number(r?.index);
+    if (Number.isInteger(idx) && events[idx]) out.set(events[idx].id, Number(r?.relevance_score ?? 0));
+  }
+  return out;
+}
+
+/** 门槛关：本回合是否值得跑召回。 */
+export function recallWorthRunning(): boolean {
+  if (!vaultMode() || !vaultSettings.recall.enabled) return false;
+  const chat = getContext()?.chat ?? [];
+  const cfg = vaultSettings.recall;
+  if (chat.length < cfg.minFloors) return false;
+  const windowFrom = Math.max(1, chat.length - cfg.recentWindow);
+  return vaultData.events.some(e => e.sourceFloors[1] < windowFrom);
+}
+
+let cached: { key: string; text: string } | null = null;
+export function invalidateVaultRecallCache(): void { cached = null; }
+
+function cacheKey(query: string): string {
+  const chat = getContext()?.chat ?? [];
+  const last = chat[chat.length - 1]?.mes ?? '';
+  const cfg = vaultSettings.recall;
+  return `${getContext()?.getCurrentChatId?.() ?? ''}|${chat.length}|${docHash(last.slice(-800))}|${docHash(query)}|${docHash(vaultData.events.map(e => e.id).join(','))}|${cfg.lexicalTopK},${cfg.denseTopK},${cfg.finalCount},${cfg.budgetChars}`;
+}
+
+/** 执行一轮召回并写注入槽。生成拦截器里 await；任何失败静默降级。 */
+export async function runVaultRecall(signal?: AbortSignal): Promise<void> {
+  if (!recallWorthRunning()) { setVaultRecallText(''); vaultRecallDebug.status = '未召回：未启用或无窗口外旧记忆'; return; }
+  const cfg = vaultSettings.recall;
+  const chat = getContext()?.chat ?? [];
+  const windowFrom = Math.max(1, chat.length - cfg.recentWindow);
+  const recent = chat.slice(Math.max(0, chat.length - cfg.recentWindow)).map(m => cleanForSummary(m.mes)).join('\n');
+  const query = buildQuery(vaultData, recent);
+  const key = cacheKey(query.text);
+  if (cfg.cache && cached?.key === key) {
+    setVaultRecallText(cached.text);
+    vaultRecallDebug.status = '召回完成（复用缓存）';
+    return;
+  }
+  vaultRecallDebug.gates = [];
+  vaultRecallDebug.hits = [];
+  vaultRecallDebug.status = '召回中';
+  try {
+    // 门槛关记录
+    const pool = vaultData.events.filter(e => e.sourceFloors[1] < windowFrom);
+    vaultRecallDebug.gates.push({ name: '① 门槛：窗口外旧事件', input: vaultData.events.length, output: pool.length });
+    vaultRecallDebug.gates.push({ name: '② 查询构造', input: cfg.recentWindow, output: query.terms.length, note: `${query.people.length} 人 / ${query.places.length} 地 / ${query.things.length} 物` });
+
+    const lexical = cfg.gates.lexical ? scoreLexical(pool, query.terms) : new Map<string, number>();
+    let dense = new Map<string, number>();
+    let rr = new Map<string, number>();
+    if (cfg.useVector) {
+      if (cfg.gates.dense) {
+        try { dense = await denseScores(query.text, pool, signal); }
+        catch (e) { console.warn('[事件卡] 向量关降级：', e); }
+      }
+      if (cfg.gates.rerank) {
+        const cand = pool.filter(e => (dense.get(e.id) ?? 0) >= cfg.denseThreshold).slice(0, 30);
+        try { rr = await rerankScores(query.text, cand.length ? cand : pool.slice(0, 30), signal); }
+        catch (e) { console.warn('[事件卡] 精排关降级：', e); }
+      }
+    }
+    const plan = planVaultRecall(vaultData, query, lexical, dense, rr, {
+      lexicalTopK: cfg.lexicalTopK, denseTopK: cfg.denseTopK,
+      denseThreshold: cfg.denseThreshold, rerankThreshold: cfg.rerankThreshold,
+      finalCount: cfg.finalCount, gates: cfg.gates,
+    }, cfg.budgetChars, windowFrom);
+    // 前两关的运行时记录 + 后续关卡的规划结果
+    vaultRecallDebug.gates = [vaultRecallDebug.gates[0], vaultRecallDebug.gates[1], ...plan.gates.slice(1)];
+    vaultRecallDebug.hits = plan.selected.map(e => ({
+      id: e.id,
+      score: Number((plan.candidates.find(c => c.id === e.id)?.score ?? 0).toFixed(3)),
+      reason: plan.candidates.find(c => c.id === e.id)?.reason.join('+') ?? '',
+    }));
+    const text = plan.selected.length
+      ? `[相关回忆]\n${plan.selected.map(formatRecallLine).join('\n')}`
+      : '';
+    setVaultRecallText(text);
+    vaultRecallDebug.status = text ? `召回完成：${plan.selected.length} 条` : '召回完成：无内容达标';
+    vaultRecallDebug.lastRunAt = Date.now();
+    if (cfg.cache) cached = { key, text };
+  } catch (e) {
+    console.warn('[事件卡] 召回失败（降级为不召回）:', e);
+    vaultRecallDebug.status = `失败：${e instanceof Error ? e.message : String(e)}`;
+    setVaultRecallText('');
+  }
+}
