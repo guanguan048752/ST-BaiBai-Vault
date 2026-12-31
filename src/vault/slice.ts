@@ -7,45 +7,18 @@
  */
 import type { STMessage } from '@/st/context';
 import { stripThinkBlocks } from '@/memory/timeTag';
+import { activeFilterRules, applyFilterRules, DEFAULT_FILTER_RULES, type FilterRule } from './tags';
 
-export interface FilterRule { start: string; end: string }
-
-export const DEFAULT_FILTER_RULES: FilterRule[] = [
-  { start: '<think>', end: '</think>' },
-  { start: '<thinking>', end: '</thinking>' },
-  { start: '<analysis>', end: '</analysis>' },
-  { start: '```', end: '```' },
-];
-
-function escapeRe(v: string): string {
-  return v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/** 成对标签整块删除；单端标签按截断语义处理。与事件卡总结的过滤口径一致。 */
-export function applyFilterRules(text: string, rules: FilterRule[] = DEFAULT_FILTER_RULES): string {
-  let out = String(text ?? '');
-  for (const rule of rules) {
-    const start = rule.start || '';
-    const end = rule.end || '';
-    if (start && end) out = out.replace(new RegExp(`${escapeRe(start)}[\\s\\S]*?${escapeRe(end)}`, 'gi'), '');
-    else if (start) {
-      const at = out.toLowerCase().indexOf(start.toLowerCase());
-      if (at !== -1) out = out.slice(0, at);
-    } else if (end) {
-      const at = out.toLowerCase().indexOf(end.toLowerCase());
-      if (at !== -1) out = out.slice(at + end.length);
-    }
-  }
-  return out;
-}
+export { applyFilterRules, DEFAULT_FILTER_RULES, activeFilterRules };
+export type { FilterRule };
 
 /**
- * 去标签但保留全部正文：
- *  - 思维链 / 代码块 / HTML 注释 / 柏宝书托管旁注整块删；
+ * 去标签但保留全部正文（规则由 tags.ts 统一收口，四路请求共用）：
+ *  - 思维链 / 代码块 / 设置页可编辑的额外剔除标签 / HTML 注释 / 柏宝书托管旁注整块删；
  *  - 时间标签 <bbs_start>/<bbs_end> 转成可读的一行文本（时间线总结要用到，不能当噪声丢）；
  *  - 其余标签（如状态栏自定义块）由可配规则处理，正文一字不裁。
  */
-export function cleanForSummary(mes: string, rules: FilterRule[] = DEFAULT_FILTER_RULES): string {
+export function cleanForSummary(mes: string, rules: FilterRule[] = activeFilterRules()): string {
   let s = String(mes ?? '').normalize('NFKC').replace(/\r\n?/g, '\n');
   s = stripThinkBlocks(s);
   s = applyFilterRules(s, rules);
@@ -99,7 +72,7 @@ export interface VaultSlice {
  * 避免「0-based 内部索引 ↔ 1-based 展示/提示词」来回换算造成导入后错位。
  */
 export function buildSlice(chat: STMessage[], opts: SliceOptions): VaultSlice {
-  const rules = opts.rules ?? DEFAULT_FILTER_RULES;
+  const rules = opts.rules ?? activeFilterRules();
   const len = chat.length;
   const hardEnd = Math.max(0, len - Math.max(0, Math.floor(opts.delayFloors)));
   const end = Math.min(opts.target && opts.target > 0 ? Math.floor(opts.target) : hardEnd, hardEnd);

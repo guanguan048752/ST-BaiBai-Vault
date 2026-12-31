@@ -104,6 +104,17 @@ export interface VaultSettings {
   };
   /** 提示词可编辑：协议主体在 prompt.ts，这里允许覆盖写作风格与附加要求 */
   prompts: { style: string; extra: string };
+  /** 标签剔除：额外要整块删掉的包裹符，作用于所有发给模型的正文 */
+  filters: { excludeTags: string };
+  /** 剧情大纲（简略版「间→面」）：人工维护当前阶段，把当前+后一阶段注入正文模型 */
+  outline: {
+    /** 是否把当前阶段 + 后一阶段附带给正文模型 */
+    inject: boolean;
+    /** 生成大纲时附带多少字本库记忆 */
+    memoryMaxChars: number;
+    /** 生成大纲时附带最近多少楼去标签正文 */
+    recentFloors: number;
+  };
   ui: {
     showTopBar: boolean;
     showQuickReply: boolean;
@@ -165,6 +176,8 @@ function defaults(): VaultSettings {
       budgetChars: 1800,
     },
     prompts: { style: '', extra: '' },
+    filters: { excludeTags: 'reasoning,outline_widget,status_bar,summary_widget' },
+    outline: { inject: true, memoryMaxChars: 14000, recentFloors: 8 },
     ui: { showTopBar: true, showQuickReply: false, showMenu: true, hideSummarized: true, keepVisible: 6 },
   };
 }
@@ -267,6 +280,12 @@ function normalize(raw: unknown): VaultSettings {
       budgetChars: Math.max(300, Math.floor(n(o.anchors?.budgetChars, d.anchors.budgetChars))),
     },
     prompts: { style: s(o.prompts?.style, ''), extra: s(o.prompts?.extra, '') },
+    filters: { excludeTags: s(o.filters?.excludeTags, d.filters.excludeTags) },
+    outline: {
+      inject: b(o.outline?.inject, d.outline.inject),
+      memoryMaxChars: Math.max(1000, Math.floor(n(o.outline?.memoryMaxChars, d.outline.memoryMaxChars))),
+      recentFloors: Math.max(0, Math.floor(n(o.outline?.recentFloors, d.outline.recentFloors))),
+    },
     ui: {
       showTopBar: b(o.ui?.showTopBar, d.ui.showTopBar),
       showQuickReply: b(o.ui?.showQuickReply, d.ui.showQuickReply),

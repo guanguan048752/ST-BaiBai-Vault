@@ -33,6 +33,24 @@ v2.4.0 的「从 MemoryVault 导入」只做**数据格式兼容**：`src/vault/
 其 NOTICE 记载该作品包含源自 [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox) 的软件，
 同样按 Apache-2.0 授权。Apache-2.0 全文见 <http://www.apache.org/licenses/LICENSE-2.0>。
 
+## ST-SevenDaysCal（MIT + NO CLAUDE License, MITNC-1.0）
+
+v2.5.0 的「标签剔除」与「剧情大纲（简略版间 → 面）」参考了
+[atonal519/ST-SevenDaysCal](https://github.com/atonal519/ST-SevenDaysCal)（构画 v4.3.1）：
+
+| 上游材料 | 本项目对应 | 方式 |
+|---|---|---|
+| `utils/shared-body-wrappers.js` 的 `normalizeWrapperRules` / `sanitizeStoryBody` 与「剔除包裹符」设置、`[DRAFT]...[/DRAFT]` 命名中括号剔除 | `src/vault/tags.ts` | 只借鉴规则解析与成对包裹符语义；我们是「保留全部正文、只整块删噪声」，不做 keepTags 白名单反转，也不复制其解析树实现 |
+| `business/outline/prompts.js` 的 `buildOutlinePrompt` / `buildOutlineCreationContract` / `buildOutlineInjectionText`、`business/space/prompts.js` 的面草稿合同与 `PLAYER_SPOILER_GUIDANCE` | `src/vault/outline.ts` | 提示词**规则表述与示例改写**：编剧顾问第三人称、玩家视角防剧透、节点是阶段而非流水、Beat 五栏 + Scene/Subtext/Think、`<outline_widget>` 固定格式、当前节点 + 下个节点含蓄注入；解析、存储、人工阶段维护、附带本库记忆、取消与 UI 均为本项目自行实现 |
+| `business/outline/injection.js` 的「只投影当前 + 后一节点」与 `OUTLINE_INJECT_DEPTH` | `src/vault/outline.ts` | 投影语义改写，用本仓库独立注入槽与深度 |
+
+上游：`MIT + NO CLAUDE License (MITNC-1.0)`，SPDX `LicenseRef-MITNC-1.0`，
+Copyright (c) 2026 atonal519。其许可第 1 节要求保留版权声明、许可声明与第 2 节
+（NO CLAUDE EXCLUSION）并向下传递；**许可全文见
+[THIRD_PARTY_LICENSES/ST-SevenDaysCal-MITNC-1.0.txt](THIRD_PARTY_LICENSES/ST-SevenDaysCal-MITNC-1.0.txt)，
+本节涉及的材料及其衍生部分仍受该许可第 2 节约束**。本仓库未复制上游源码文件，
+只改写上述提示词规则与字段合同；未对上游项目本身另行授权或添加许可声明。
+
 ## ST-BaiBai-Book
 
 本项目保留的部分底层工具（`src/api/`、`src/memory/` 下无启动副作用的工具模块、

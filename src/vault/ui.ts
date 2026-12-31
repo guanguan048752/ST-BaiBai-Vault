@@ -27,6 +27,12 @@ import {
   vectorStats, vectorSwitchText, type VecDoc, type VectorStats,
 } from './vectors';
 import { convertMemoryVault, mergeVaultData, readMemoryVaultChat } from './import-memory';
+import {
+  buildOutlineInjectionText, cancelVaultOutline, clearVaultOutline, generateVaultOutline,
+  loadOutline, mutateOutline, outlineData, outlineState, refreshOutlineInjection,
+  serializeOutlineBeats, setOutlineCursor, setOutlineWish, type OutlineBeat,
+} from './outline';
+import { formatExcludeTags } from './tags';
 import { clearVaultKV, VECTOR_STORE } from './idb';
 import { VAULT_MEMORY_ROLES } from './types';
 import type { VaultAnchor, VaultArc, VaultCharacter, VaultEvent, VaultItem, VaultLocation, VaultRelation } from './types';
@@ -36,9 +42,9 @@ const TOP_BTN_ID = 'bbv-topbar-button';
 const QR_BTN_ID = 'bbv-qr-button';
 const MENU_ITEM_ID = 'bbv-menu-item';
 
-type Tab = 'events' | 'characters' | 'relations' | 'arcs' | 'locations' | 'items' | 'settings' | 'debug' | 'manage';
+type Tab = 'events' | 'outline' | 'characters' | 'relations' | 'arcs' | 'locations' | 'items' | 'settings' | 'debug' | 'manage';
 const TABS: Array<[Tab, string]> = [
-  ['events', '时间线'], ['characters', '人物'], ['relations', '关系网'], ['arcs', '弧光'],
+  ['events', '时间线'], ['outline', '大纲'], ['characters', '人物'], ['relations', '关系网'], ['arcs', '弧光'],
   ['locations', '地点'], ['items', '重要物品'], ['settings', '设置'], ['debug', '召回'],
   ['manage', '数据管理'],
 ];
@@ -396,6 +402,81 @@ function worldHtml(kind: 'location' | 'item'): string {
   }).join('') : `<div class="v-empty">暂无${isLoc ? '地点' : '物品'}记录。总结时会单独盘点这两本台账。</div>`);
 }
 
+/** 单个阶段的编辑表单（沿用各台账页的 data-f 表单写法）。 */
+function outlineBeatForm(index: number): string {
+  const b: OutlineBeat = outlineData.beats[index] ?? {
+    time: '', title: '', type: '', line: '', outcome: '', scene: '', subtext: '', think: '',
+  };
+  const f = (name: keyof OutlineBeat, label: string) =>
+    `<label class="v-field">${label}<input data-f="${name}" value="${attr(b[name])}"></label>`;
+  const t = (name: keyof OutlineBeat, label: string) =>
+    `<label class="v-field">${label}<textarea data-f="${name}">${esc(b[name])}</textarea></label>`;
+  return `<div class="v-section"><h3>${index >= 0 ? `编辑第 ${index + 1} 阶段` : '新增阶段'}</h3>
+    <div class="v-grid">${f('time', '推演时间')}${f('title', '标题')}${f('type', '类型')}${f('line', '所属故事线')}${f('outcome', '可能达到的阶段局面')}</div>
+    <div class="v-grid" style="margin-top:9px">${t('scene', 'Scene：行动与局面变化')}${t('subtext', 'Subtext：文学化题记')}${t('think', 'Think：成立依据与叙事作用')}</div>
+    <div class="v-actions"><button class="v-primary" data-action="outline-save-beat" data-key="${index}">保存阶段</button><button data-action="cancel-edit">取消</button></div>
+  </div>`;
+}
+
+/** 大纲页状态行纯文本：生成进度、已存阶段与最近错误，轮询时复用同一口径。 */
+function outlineStatusText(): string {
+  const base = outlineState.running ? outlineState.status
+    : outlineState.status === '未运行'
+      ? (outlineData.beats.length ? `已存 ${outlineData.beats.length} 个阶段，当前第 ${outlineData.cursor} 阶段` : '尚未生成大纲')
+      : outlineState.status;
+  return outlineState.lastError ? `${base} · 最近错误：${outlineState.lastError}` : base;
+}
+
+/** 新模块「大纲」：填创作要求 → 走总结 API 生成阶段 → 人工维护当前阶段 → 注入当前+后一阶段。 */
+function outlineHtml(): string {
+  const d = outlineData;
+  const total = d.beats.length;
+  const current = d.cursor;
+  const injectText = buildOutlineInjectionText(d.beats, current);
+  const cards = d.beats.map((b, i) => {
+    const no = i + 1;
+    const on = no === current;
+    return `<div class="v-card" ${on ? 'style="border-color:var(--v-accent,#4b8bf4)"' : ''}>
+      <h4>${on ? '<span class="v-pill">当前阶段</span>' : ''}第 ${no} 阶段 · ${esc([b.time, b.title ? `《${b.title}》` : '', b.type].filter(Boolean).join('·'))}</h4>
+      ${b.line || b.outcome ? `<div class="v-meta">所属线：${esc(b.line || '未写')} · 阶段局面：${esc(b.outcome || '未写')}</div>` : ''}
+      <div class="v-text">${esc(b.scene)}</div>
+      ${b.subtext ? `<div class="v-meta">题记：${esc(b.subtext)}</div>` : ''}
+      ${b.think ? `<div class="v-meta">依据：${esc(b.think)}</div>` : ''}
+      <div class="v-actions">
+        <button class="${on ? '' : 'v-primary'}" data-action="outline-set-current" data-key="${no}" ${on ? 'disabled' : ''}>${on ? '已是当前' : '设为当前'}</button>
+        <button data-action="outline-edit" data-key="${i}">编辑</button>
+        <button class="v-danger" data-action="outline-del-beat" data-key="${i}">删除</button>
+      </div></div>`;
+  }).join('');
+  return `<div class="v-section"><h3>剧情大纲（简略版「间 → 面」）</h3>
+    <div class="v-meta">写下你希望后续剧情如何推动的建议，或整块主线；点「生成大纲」会走总结 API，并把本库记忆与最近原文一并交给模型，接收固定格式 <code>&lt;outline_widget&gt;</code> 后存成阶段节点。当前阶段由你人工点选，不做小模型判定。</div>
+    <label class="v-field" style="margin-top:9px">后续剧情推动建议 / 整块主线<textarea id="v-outline-wish" style="min-height:92px">${esc(d.wish)}</textarea></label>
+    <div class="v-actions">
+      <button class="v-primary" data-action="outline-generate" ${outlineState.running ? 'disabled' : ''}>生成大纲（走总结 API）</button>
+      <button data-action="outline-save-wish">只保存输入</button>
+      <button data-action="outline-stop" ${outlineState.running ? '' : 'disabled'}>停止</button>
+      <button class="v-danger" data-action="outline-clear" ${outlineState.running ? 'disabled' : ''}>清空大纲</button>
+    </div>
+    <div class="v-row" style="margin-top:8px"><span class="v-meta" id="v-outline-status">${esc(outlineStatusText())}</span></div>
+    <div class="v-meta">附带记忆 = 本库全量台账（事件/人物/有向关系/弧光/地点/物品/标签）+ 最近 ${vaultSettings.outline.recentFloors} 楼去标签原文，上限 ${vaultSettings.outline.memoryMaxChars} 字；设置页可调。标签剔除规则对这里同样生效。</div>
+  </div>
+  <div class="v-section"><h3>当前阶段与注入预览</h3>
+    <div class="v-row">
+      <span class="v-meta">当前第 <b>${current}</b> / ${total} 阶段</span>
+      <button data-action="outline-prev" ${current <= 1 ? 'disabled' : ''}>← 上一阶段</button>
+      <button data-action="outline-next" ${!total || current >= total ? 'disabled' : ''}>下一阶段 →</button>
+      <label><input type="checkbox" data-s="outline.inject" ${vaultSettings.outline.inject ? 'checked' : ''}> 注入当前+后一阶段给正文模型</label>
+      <button data-action="save-settings">保存注入开关</button>
+    </div>
+    <div class="v-meta">注入用独立槽，措辞要求模型含蓄把握方向、不点破、不替玩家决定未决事项；只带当前与后一阶段，不带整份大纲。</div>
+    <div class="v-text" style="margin-top:8px;padding:9px;border:1px dashed var(--v-border,#d3dce6);border-radius:8px">${injectText ? esc(injectText) : '<span class="v-meta">（暂无可注入的阶段：先生成大纲或设置当前阶段）</span>'}</div>
+  </div>
+  <div class="v-section"><h3>阶段列表（${total}）</h3>
+    ${editing?.kind === 'outline' ? outlineBeatForm(num(editing.key, -1)) : '<div class="v-row"><button class="v-primary" data-action="outline-add">+ 新增阶段</button></div>'}
+    ${cards || '<div class="v-empty">还没有阶段。填好上面的创作要求后点「生成大纲」。</div>'}
+  </div>`;
+}
+
 function settingsHtml(): string {
   const s = vaultSettings;
   const r = s.recall;
@@ -491,6 +572,21 @@ function settingsHtml(): string {
     </div>
     <div class="v-actions"><button data-action="save-settings">保存设置</button><span class="v-meta">生成/补齐按钮在「数据管理」页</span></div>
   </div>
+  <div class="v-section"><h3>标签剔除（作用于所有发给模型的正文）</h3>
+    <div class="v-meta">内置固定剔除 <code>&lt;think&gt;</code> / <code>&lt;thinking&gt;</code> / <code>&lt;analysis&gt;</code> / 代码块。下面填的是**额外**要整块删掉的包裹符：四项出口共用——批量总结原文、召回查询与原文片段、交给 embedding 的文档、L0 锚点的逐楼原文。聊天记录本身不改。</div>
+    <label class="v-field" style="margin-top:9px">额外剔除标签（逗号 / 分号 / 换行分隔）<textarea data-s="filters.excludeTags" style="min-height:72px">${esc(s.filters.excludeTags)}</textarea></label>
+    <div class="v-meta">写法：<code>think</code> 或 <code>&lt;think&gt;</code> 会展开成成对标签；<code>[DRAFT]</code> 或 <code>[DRAFT]...[/DRAFT]</code> 支持命名中括号；也可用 <code>START...END</code> 指定任意成对包裹符。保存后会自动规范化成 <code>START...END</code> 形式。</div>
+    <div class="v-actions"><button data-action="save-settings">保存设置</button></div>
+  </div>
+  <div class="v-section"><h3>大纲（生成设置）</h3>
+    ${chk('outline.inject', s.outline.inject, '注入当前+后一阶段给正文模型')}
+    <div class="v-grid" style="margin-top:8px">
+      <label class="v-field">生成时附带记忆字数上限<input data-s="outline.memoryMaxChars" type="number" value="${s.outline.memoryMaxChars}"></label>
+      <label class="v-field">附带最近原文楼数<input data-s="outline.recentFloors" type="number" min="0" value="${s.outline.recentFloors}"></label>
+    </div>
+    <div class="v-meta" style="margin-top:6px">生成大纲走「总结 API」的同一套端点/模型/Key；页面与阶段维护在「大纲」页，数据存在聊天的独立 key 里，不进记忆包、不随删档或回退批次清空。</div>
+    <div class="v-actions"><button data-action="save-settings">保存设置</button></div>
+  </div>
   <div class="v-section"><h3>提示词附加</h3>
     <label class="v-field">写作风格覆盖<textarea data-s="prompts.style">${esc(s.prompts.style)}</textarea></label>
     <label class="v-field" style="margin-top:8px">附加要求<textarea data-s="prompts.extra">${esc(s.prompts.extra)}</textarea></label>
@@ -537,6 +633,7 @@ function debugHtml(): string {
 function bodyHtml(): string {
   switch (tab) {
     case 'events': return eventsHtml();
+    case 'outline': return outlineHtml();
     case 'characters': return charactersHtml();
     case 'relations': return relationsHtml();
     case 'arcs': return arcsHtml();
@@ -598,10 +695,11 @@ function saveSettingsFrom(root: ShadowRoot): void {
     const value = el instanceof HTMLInputElement && el.type === 'checkbox' ? el.checked
       : el instanceof HTMLInputElement && el.type === 'number' ? num(el.value)
         : el.value;
-    setSetting(key, value);
+    setSetting(key, key === 'filters.excludeTags' ? formatExcludeTags(String(value)) : value);
   });
   statusText = '设置已保存';
   refreshVaultInjection();
+  refreshOutlineInjection();
   invalidateVaultRecallCache();
   syncVaultButtons();
   void syncVaultHidden();
@@ -725,6 +823,9 @@ function bindPanelEvents(root: ShadowRoot): void {
     const kind = target.dataset.kind;
     if (action === 'backdrop') { if (target === ev.target) closeVaultPanel(); return; }
     ev.stopPropagation();
+    // 大纲页任何按钮都可能触发整页重绘：先把创作要求草稿存下来，避免未提交的输入被冲掉。
+    const wishEl = q<HTMLTextAreaElement>(root, '#v-outline-wish');
+    if (wishEl && wishEl.value !== outlineData.wish) setOutlineWish(wishEl.value);
     switch (action) {
       case 'close': closeVaultPanel(); break;
       case 'tab':
@@ -793,6 +894,57 @@ function bindPanelEvents(root: ShadowRoot): void {
         break;
       }
       case 'mv-import-file': q<HTMLInputElement>(root, '#v-mv-file')?.click(); break;
+      case 'outline-save-wish':
+        setOutlineWish(q<HTMLTextAreaElement>(root, '#v-outline-wish')?.value ?? '');
+        statusText = '大纲创作要求已保存'; renderVaultPanel(); break;
+      case 'outline-generate': {
+        setOutlineWish(q<HTMLTextAreaElement>(root, '#v-outline-wish')?.value ?? '');
+        statusText = '开始生成大纲（附带本库记忆）…'; renderVaultPanel();
+        const r = await generateVaultOutline();
+        statusText = r.success ? `大纲已生成：${r.beats} 个阶段，当前第 1 阶段`
+          : (r.cancelled ? '已停止大纲生成' : `大纲生成失败：${r.error}`);
+        renderVaultPanel(); break;
+      }
+      case 'outline-stop': cancelVaultOutline(); statusText = '已请求停止大纲生成'; renderVaultPanel(); break;
+      case 'outline-clear': {
+        if (!window.confirm('确定清空本聊天的大纲？（事件卡记忆与聊天记录不受影响）')) break;
+        clearVaultOutline(); statusText = '已清空大纲'; renderVaultPanel(); break;
+      }
+      case 'outline-set-current':
+        setOutlineCursor(num(key, 1));
+        statusText = `当前阶段已设为第 ${outlineData.cursor} 阶段`; renderVaultPanel(); break;
+      case 'outline-prev': setOutlineCursor(outlineData.cursor - 1); statusText = `当前阶段：第 ${outlineData.cursor} 阶段`; renderVaultPanel(); break;
+      case 'outline-next': setOutlineCursor(outlineData.cursor + 1); statusText = `当前阶段：第 ${outlineData.cursor} 阶段`; renderVaultPanel(); break;
+      case 'outline-add': editing = { kind: 'outline', key: '-1' }; renderVaultPanel(); break;
+      case 'outline-edit': editing = { kind: 'outline', key }; renderVaultPanel(); break;
+      case 'outline-del-beat': {
+        const idx = num(key, -1);
+        mutateOutline(d => {
+          if (idx < 0 || idx >= d.beats.length) return;
+          d.beats.splice(idx, 1);
+          d.raw = serializeOutlineBeats(d.beats);
+          if (d.cursor > d.beats.length) d.cursor = d.beats.length;
+          else if (idx + 1 < d.cursor) d.cursor--;
+        }, true);
+        statusText = '已删除该阶段'; renderVaultPanel(); break;
+      }
+      case 'outline-save-beat': {
+        const idx = num(key, -1);
+        const beat: OutlineBeat = {
+          time: field(root, 'time'), title: field(root, 'title'), type: field(root, 'type'),
+          line: field(root, 'line'), outcome: field(root, 'outcome'), scene: field(root, 'scene'),
+          subtext: field(root, 'subtext'), think: field(root, 'think'),
+        };
+        if (!beat.title || !beat.scene) { statusText = '标题与 Scene 不能为空'; renderVaultPanel(); break; }
+        mutateOutline(d => {
+          if (idx >= 0 && idx < d.beats.length) d.beats[idx] = beat;
+          else d.beats.push(beat);
+          d.raw = serializeOutlineBeats(d.beats);
+          if (!d.cursor) d.cursor = 1;
+        }, true);
+        editing = null;
+        statusText = `已保存阶段（共 ${outlineData.beats.length} 个）`; renderVaultPanel(); break;
+      }
       case 'summarize': case 'summarize-to': {
         statusText = '开始总结…'; renderVaultPanel();
         const targetFloor = action === 'summarize-to' ? num(q<HTMLInputElement>(root, '#v-target')?.value) : undefined;
@@ -1028,14 +1180,18 @@ export function syncVaultButtons(): void {
 export function bindVaultUI(): void {
   markVaultBooted();
   loadVault();
+  loadOutline();
   syncVaultButtons();
   refreshVaultInjection();
+  refreshOutlineInjection();
   const ctx = getContext();
   if (ctx?.eventSource?.on && ctx.eventTypes?.CHAT_CHANGED) {
     ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, () => {
       loadVault();
+      loadOutline();
       closeVaultPanel();
       refreshVaultInjection();
+      refreshOutlineInjection();
       // 切聊天后按新聊天的 cursor 重算隐藏边界（稍延迟，等 ST 完成聊天渲染）。
       setTimeout(() => void syncVaultHidden(), 300);
       void refreshAnchorStats();
@@ -1050,7 +1206,7 @@ export function bindVaultUI(): void {
   let lastState = '';
   let anchorLastRun = vaultAnchorState.lastRunAt;
   setInterval(() => {
-    const sig = `${vaultEngineState.running}|${vaultEngineState.status}|${vaultRecallDebug.status}|${vaultAnchorState.status}`;
+    const sig = `${vaultEngineState.running}|${vaultEngineState.status}|${vaultRecallDebug.status}|${vaultAnchorState.status}|${outlineState.status}`;
     const root = shadow();
     if (!root?.querySelector('[data-panel]')) return;
     // 状态栏单独更新，不必整页重建。
@@ -1068,13 +1224,16 @@ export function bindVaultUI(): void {
     // 向量补齐可能跑几十批，只更新状态行，不整页重绘（会冲掉输入框与勾选框）。
     const vectorLabel = q<HTMLElement>(root, '#v-vector-status');
     if (vectorLabel && vectorLabel.textContent !== vectorRuntime.status) vectorLabel.textContent = vectorRuntime.status;
+    // 大纲生成可能耗时较久：同样只更新大纲页那一行状态，不冲掉创作要求输入框。
+    const outlineLabel = q<HTMLElement>(root, '#v-outline-status');
+    if (outlineLabel && outlineLabel.textContent !== outlineStatusText()) outlineLabel.textContent = outlineStatusText();
     if (anchorLastRun !== vaultAnchorState.lastRunAt) {
       anchorLastRun = vaultAnchorState.lastRunAt;
       void refreshAnchorStats(tab === 'manage');
       void refreshVectorStats();
     }
     // 正在编辑表单、或停在设置/数据管理页时不整页重绘：会冲掉未提交的控件值。
-    if (root.querySelector('[data-f]') || tab === 'settings' || tab === 'manage') {
+    if (root.querySelector('[data-f]') || tab === 'settings' || tab === 'manage' || tab === 'outline') {
       rev = vaultMeta.rev; lastState = sig;
       return;
     }

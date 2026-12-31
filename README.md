@@ -19,7 +19,7 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 然后刷新页面。也可以手动把本仓库整个目录放到
 `SillyTavern/public/scripts/extensions/third-party/ST-BaiBai-Vault/`。
 
-仓库根目录带 `manifest.json` 与已构建好的 `dist/index.js`（约 184 KB / gzip 71 KB），装完即可用，无需自己编译。
+仓库根目录带 `manifest.json` 与已构建好的 `dist/index.js`（约 225 KB / gzip 85 KB），装完即可用，无需自己编译。
 入口在**顶栏「剧情总结」按钮**（另有输入框上方快捷按钮、魔杖菜单项，三处可在设置里各自开关）。
 
 与原版柏宝书共存时，两个扩展是不同目录、不同 `generate_interceptor` 全局函数、不同 `setExtensionPrompt` 槽、不同 `chat_metadata` / `extension_settings` key、不同 IndexedDB 库，互不覆盖；原版照常更新即可。
@@ -57,7 +57,8 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 4. 想开向量关：设置里填硅基流动 Key（留空则**只读**兼容原版柏宝书设置页已填的 Key，不写回、不依赖它的源码），打开 `useVector`。默认模型是免费的 `BAAI/bge-m3` 与 `BAAI/bge-reranker-v2-m3`，**默认 `useVector=false`，零外部调用**（L0 锚点也默认只在配了 Key 后由你手动或总结后触发，见下文）；词法、门槛、扩散、预算等关不依赖向量。向量缓存放 IndexedDB。
 5. **导入 / 导出**：导出 JSON 包包含全部卡片、来源楼层、游标、批次，默认还带上逐楼锚点（可在管理页取消勾选）；导入可选保留包内游标或自定义，包里的锚点会写回私有库。
 6. 面板里有**召回调试**：每关候选数、命中详情、向量运行状况与运行告警（外部关卡降级的具体原因都在这里）。
-7. 不常用操作都在**「数据管理」页**：L0 锚点的**生成/补齐缺漏、停止、清空、统计、失败原因明细与并发/单次楼数**（端点与开关在设置页）、**向量覆盖率与一键补齐/停止/清空缓存**、自动隐藏开关与最近保留楼数、立即同步 / 全部显示、手动改游标、回退批次、导入导出、**从 MemoryVault 导入已总结的记忆**、**删档**（只清本聊天的事件卡记忆，可勾选同时恢复隐藏原文）。想验证删档后重新导入会不会丢数据：先导出（勾上带锚点）→ 删档（勾上清空锚点）→ 导入同一份包，状态栏会报告还原到的楼层、带来源楼层的概要条数与锚点张数。
+7. **「大纲」页**：写下后续剧情推动建议或整块主线，点「生成大纲」走总结 API（会附带本库记忆与最近原文），模型按固定 `<outline_widget>` 格式返回阶段节点并存档；点阶段上的「设为当前」人工维护进度，当前 + 后一阶段会以「含蓄把握方向、不点破」的措辞注入给正文模型，页面上有注入预览。详见下文。
+8. 不常用操作都在**「数据管理」页**：L0 锚点的**生成/补齐缺漏、停止、清空、统计、失败原因明细与并发/单次楼数**（端点与开关在设置页）、**向量覆盖率与一键补齐/停止/清空缓存**、自动隐藏开关与最近保留楼数、立即同步 / 全部显示、手动改游标、回退批次、导入导出、**从 MemoryVault 导入已总结的记忆**、**删档**（只清本聊天的事件卡记忆，可勾选同时恢复隐藏原文）。想验证删档后重新导入会不会丢数据：先导出（勾上带锚点）→ 删档（勾上清空锚点）→ 导入同一份包，状态栏会报告还原到的楼层、带来源楼层的概要条数与锚点张数。
 
 事件卡模式可在设置里关掉；关掉后本插件停止注入、召回与总结（不再拦截生成），原版柏宝书不受影响。
 
@@ -118,15 +119,34 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 
 > 注意：**上游导出包会 strip 楼层标记并丢掉 `_addedAt` 与游标**，这正是它「导入导出丢 cursor / 来源楼层」的老问题。用它导入时来源楼层只能按事件顺序估算、游标按最大来源楼层估算，管理页会列出明确提示，请核对后再继续总结。想保住楼层信息，优先用「从本聊天的小白盒存档导入」。
 
+### 关于标签剔除与剧情大纲（v2.5.0）
+
+**标签剔除**：设置页「标签剔除」里可编辑额外剔除的包裹符，逗号 / 分号 / 换行分隔，一行一项。写法支持 `think` 或 `<think>`（自动展开成成对标签）、`[DRAFT]` 或 `[DRAFT]...[/DRAFT]`（命名中括号）、以及 `START...END` 任意显式包裹符；内置固定剔除 `<think>` / `<thinking>` / `<analysis>` / 代码块，用户关不掉。保存后会自动规范化成 `START...END` 形式。
+
+关键是**四项出口共用同一个咽喉**：所有交给模型的正文都走 `cleanForSummary()`，所以被剔除的整块内容不会出现在①批量总结原文、②召回查询构造与原文片段、③交给 embedding 的文档、④L0 锚点的逐楼原文里。聊天记录本身不改，被隐藏的原文也照常参与证据层。规则变化后向量缓存按 `chatId|id|正文指纹` 自然失效，不会把旧噪声继续算进去。
+
+**剧情大纲（简略版「间 → 面」）**：参考 [ST-SevenDaysCal](https://github.com/atonal519/ST-SevenDaysCal) 的构画思路，只做简版——没有语义路由 / 多轮讨论 / 小模型阶段判定。
+
+| 步骤 | 做法 |
+|---|---|
+| 输入 | 大纲页填「后续剧情推动建议 / 整块主线」，可只保存输入；输入草稿随聊天存档，重绘面板不丢 |
+| 生成 | 点「生成大纲」→ **走总结 API 的同一套端点 / 模型 / Key**（`request.followMain` 或独立端点），可停止；请求里只有协议 + 本库记忆 + 最近原文 + 创作要求，不带世界书/角色卡/人设 |
+| 附带记忆 | 参考项目适配柏宝书是读 `STBaiBaiBook.getInjectedHistory()`；这里对位**我们自己的记忆库**：`formatExistingSummary(vaultData)` 的全量台账（事件 / 人物 / 有向关系 / 弧光 / 地点 / 物品 / 标签）+ 最近 N 楼去标签原文，字数与楼数在设置页可调（默认 14000 字 / 8 楼），标签剔除规则同样生效 |
+| 接收 | 模型只返回 `<outline_widget>`，每节点 `Beat: 时间\|标题\|类型\|所属故事线\|阶段局面` + `Scene` / `Subtext` / `Think`；解析后落盘成结构化阶段，缺 Beat 或 Scene 的节点丢弃并报错，已有大纲不被覆盖 |
+| 维护 | 阶段可增删改、上/下一阶段或「设为当前」人工标记；**不做小模型判定当前阶段** |
+| 注入 | 独立注入槽只带**当前 + 后一阶段**，措辞要求模型含蓄把握方向、不点破、不替玩家决定未决事项；大纲页有注入预览，可在设置页或大纲页关闭 |
+
+大纲存在聊天的独立 key `baibai_vault_outline` 里，随聊天文件走、**不进记忆包**、不受「删档 / 回退批次」影响——它是尚未发生的规划，不是已发生的记忆。生成时附带的是本库记忆，不与事件卡真源混写。上游许可为 MITNC-1.0，署名与许可全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ---
 
 ## 代码结构
 
-**裁剪后的独立插件**：从原版 98 个源文件里只留下 24 个（含 2 个测试文件），删除 74 个原版源码、5 个未用的提示词文本、2 个针对原版引擎的断言脚本；`src/index.ts` 重写为纯 Vault 启动链。产物从 773 KB 降到约 207 KB（gzip 78 KB，含 L0 提示词、私有库代码与 29 KB 停用词表；v2.3.0 为 184 KB / gzip 71 KB，v2.2.0 为 152 KB / gzip 58 KB，裁剪当版为 129 KB / gzip 49 KB），`dist/index.css` 也不再需要（面板样式在 shadow DOM 内自带）。
+**裁剪后的独立插件**：从原版 98 个源文件里只留下 24 个（含 2 个测试文件），删除 74 个原版源码、5 个未用的提示词文本、2 个针对原版引擎的断言脚本；`src/index.ts` 重写为纯 Vault 启动链。产物从 773 KB 降到约 225 KB（gzip 85 KB，含 L0 提示词、私有库代码与 29 KB 停用词表；v2.4.0 为 207 KB / gzip 78 KB，v2.3.0 为 184 KB / gzip 71 KB，v2.2.0 为 152 KB / gzip 58 KB，裁剪当版为 129 KB / gzip 49 KB），`dist/index.css` 也不再需要（面板样式在 shadow DOM 内自带）。
 
 保留的原版**底层工具**（不注册任何原版功能）：`api/client.ts`（OpenAI 兼容请求 / 主 API 代理）、`api/settings.ts`（渠道类型与向量模型解析）、`memory/json.ts`、`memory/timeTag.ts`（去思维链）、`memory/types.ts`、`memory/imageTag.ts`、`memory/vector/depth.ts`、`memory/vector/embed.ts`、`st/context.ts`、`st/toast.ts`、`globals.d.ts`。它们的 `hydrateSettings` / `persist` / 公共 API 注册都不会被调用。
 
-独立命名空间：`generate_interceptor = bbsVault_generateInterceptor`、`chat_metadata`/`extension_settings` = `baibai_book_vault`、注入槽 = `baibai_vault_memory` / `baibai_vault_recall`、IndexedDB = `baibai_vault_vectors`（`vectors` + `anchors` 两个 store）、隐藏标记 = `extra.vault_hidden`、DOM id 前缀 = `bbv-`。
+独立命名空间：`generate_interceptor = bbsVault_generateInterceptor`、`chat_metadata`/`extension_settings` = `baibai_book_vault`、注入槽 = `baibai_vault_memory` / `baibai_vault_recall` / `baibai_vault_outline_stage`、大纲 `chat_metadata` key = `baibai_vault_outline`、IndexedDB = `baibai_vault_vectors`（`vectors` + `anchors` 两个 store）、隐藏标记 = `extra.vault_hidden`、DOM id 前缀 = `bbv-`。
 
 新逻辑集中在 `src/vault/`：
 
@@ -147,9 +167,11 @@ https://github.com/guanguan048752/ST-BaiBai-Vault
 | `keys.ts` / `diffusion.ts` / `evidence.ts` | 多 Key 轮询、PPR 图扩散、原文分块 + MMR 证据选择 |
 | `vectors.ts` | embedding 请求唯一出口、缓存键与覆盖率统计、一键补齐/停止、运行时诊断状态 |
 | `import-memory.ts` | MemoryVault 存档 / 导出包 → Vault 的纯转换与合并（含楼层估算与告警） |
-| `vault*.test.ts`（5 个） | 切片、来源楼层、导入导出还原、召回关卡、有向关系、物品收紧、隐藏规划、删档重新导入、L0 协议与增量、锚点关卡、包携带锚点、词法层、图扩散、原文证据层、查询词上限、锚点失败重试、向量补齐、小白盒导入等测试 |
+| `tags.ts` | 可编辑标签剔除：规则解析 / 规范化、统一过滤，四路请求共用 |
+| `outline.ts` | 简略版间→面：提示词、固定格式解析、独立存档、人工阶段维护、当前+后一阶段注入、附带本库记忆生成 |
+| `vault*.test.ts`（6 个） | 切片、来源楼层、导入导出还原、召回关卡、有向关系、物品收紧、隐藏规划、删档重新导入、L0 协议与增量、锚点关卡、包携带锚点、词法层、图扩散、原文证据层、查询词上限、锚点失败重试、向量补齐、小白盒导入、标签剔除四路口径、大纲解析/注入/生成等测试 |
 
-验证：`vue-tsc --noEmit` 通过，`vite build` 通过，**71 个单测 + 12 条向量深度断言全通过**（原版的 243 个单测随其源码一起裁掉，不再适用）。
+验证：`vue-tsc --noEmit` 通过，`vite build` 通过，**86 个单测 + 12 条向量深度断言全通过**（原版的 243 个单测随其源码一起裁掉，不再适用）。
 尚未在真实 SillyTavern 里做过端到端验证，首次使用建议先小范围「按截止楼总结」看请求与卡片格式，再开向量关。
 
 ---
@@ -169,4 +191,5 @@ pnpm exec vue-tsc --noEmit
 
 - 保留的底层工具来自 [baibai-git/ST-BaiBai-Book](https://github.com/baibai-git/ST-BaiBai-Book)（柏柏）：`chat_metadata` 真源、扩展设置同步、`getContext` 薄封装、OpenAI 兼容请求与文本清洗范式是本项目稳定性的来源。原版引擎、UI、公共 API、更新检查均已移除，本仓库不跟随上游更新。
 - 总结、召回与 L0 锚点协议思路来自 [guanguan048752/SillyTavern-MemoryVault](https://github.com/guanguan048752/SillyTavern-MemoryVault)（Apache-2.0）；锚点提示词规则改写自其 `ANCHOR_GENERATION_RULES`，归属与许可详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 「标签剔除」与「大纲（简略版间→面）」的提示词与规则思路来自 [atonal519/ST-SevenDaysCal](https://github.com/atonal519/ST-SevenDaysCal)（构画，MITNC-1.0，Copyright 2026 atonal519）；许可全文与署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 `THIRD_PARTY_LICENSES/`。
 - 柏宝书上游未附带 LICENSE 文件，本仓库沿用其原状，未擅自添加许可声明；如需商用或再分发，请先取得上游作者授权。

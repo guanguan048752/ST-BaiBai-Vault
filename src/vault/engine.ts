@@ -65,10 +65,12 @@ function channel(): ApiChannel {
   };
 }
 
-async function send(messages: ChatMsg[], signal: AbortSignal): Promise<string> {
+/** 总结 API 的统一出口：跟随主 API 或独立端点。大纲生成也走这里（同一套配置与渠道）。 */
+export function sendVaultRequest(messages: ChatMsg[], signal: AbortSignal): Promise<string> {
   if (vaultSettings.request.followMain) return requestViaMainApi(messages, { signal });
   return requestCompletion(channel(), messages, { signal });
 }
+const send = sendVaultRequest;
 
 /** 发请求 + 解析 + 重试；第 2 次起去掉伪对话收尾以兼容不接受 assistant 续写的端点。 */
 async function sendAndParse(
