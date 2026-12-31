@@ -54,6 +54,10 @@ export interface VaultSettings {
     /** 各关卡开关，便于逐关排查 */
     gates: { lexical: boolean; dense: boolean; rerank: boolean; entity: boolean; causal: boolean; budget: boolean };
     lexicalTopK: number;
+    /** 查询词上限：最近窗口二元切分可能有七八百词，按实体优先 + 词频截断 */
+    queryTermsMax: number;
+    /** 一键补齐向量时单次最多算多少文档（防误点一次发几百个请求） */
+    vectorMaxDocs: number;
     denseTopK: number;
     denseThreshold: number;
     rerankThreshold: number;
@@ -135,6 +139,8 @@ function defaults(): VaultSettings {
       rerank: { url: 'https://api.siliconflow.cn/v1', key: '', model: 'BAAI/bge-reranker-v2-m3', timeoutSec: 20 },
       gates: { lexical: true, dense: true, rerank: true, entity: true, causal: true, budget: true },
       lexicalTopK: 40,
+      queryTermsMax: 120,
+      vectorMaxDocs: 600,
       denseTopK: 24,
       denseThreshold: 0.35,
       rerankThreshold: 0.2,
@@ -222,6 +228,8 @@ function normalize(raw: unknown): VaultSettings {
         budget: b(o.recall?.gates?.budget, d.recall.gates.budget),
       },
       lexicalTopK: Math.max(1, Math.floor(n(o.recall?.lexicalTopK, d.recall.lexicalTopK))),
+      queryTermsMax: Math.max(0, Math.floor(n(o.recall?.queryTermsMax, d.recall.queryTermsMax))),
+      vectorMaxDocs: Math.max(30, Math.floor(n(o.recall?.vectorMaxDocs, d.recall.vectorMaxDocs))),
       denseTopK: Math.max(1, Math.floor(n(o.recall?.denseTopK, d.recall.denseTopK))),
       denseThreshold: n(o.recall?.denseThreshold, d.recall.denseThreshold),
       rerankThreshold: n(o.recall?.rerankThreshold, d.recall.rerankThreshold),
@@ -252,7 +260,7 @@ function normalize(raw: unknown): VaultSettings {
         model: s(o.anchors?.api?.model, d.anchors.api.model),
         timeoutSec: Math.max(1, n(o.anchors?.api?.timeoutSec, d.anchors.api.timeoutSec)),
       },
-      concurrency: Math.max(1, Math.min(8, Math.floor(n(o.anchors?.concurrency, d.anchors.concurrency)))),
+      concurrency: Math.max(1, Math.min(16, Math.floor(n(o.anchors?.concurrency, d.anchors.concurrency)))),
       maxFloorsPerRun: Math.max(1, Math.floor(n(o.anchors?.maxFloorsPerRun, d.anchors.maxFloorsPerRun))),
       lexicalTopK: Math.max(1, Math.floor(n(o.anchors?.lexicalTopK, d.anchors.lexicalTopK))),
       finalCount: Math.max(1, Math.floor(n(o.anchors?.finalCount, d.anchors.finalCount))),

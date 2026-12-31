@@ -17,14 +17,19 @@ import {
 import { countVaultHidden, showAllVaultHidden, syncVaultHidden } from './hide';
 import { cancelVaultSummary, runVaultSummary, vaultEngineState } from './engine';
 import { refreshVaultInjection } from './inject';
-import { invalidateVaultRecallCache, vaultRecallDebug } from './recall';
+import { collectVaultVectorDocs, invalidateVaultRecallCache, vaultRecallDebug } from './recall';
 import {
   anchorStats, cancelVaultAnchors, clearAnchorRecords, exportAnchors, generateVaultAnchors,
-  importAnchors, vaultAnchorState,
+  importAnchors, vaultAnchorState, type AnchorStats,
 } from './anchors';
+import {
+  cancelVaultVectors, clearVectorDiagnostics, generateVaultVectors, vectorRuntime,
+  vectorStats, vectorSwitchText, type VecDoc, type VectorStats,
+} from './vectors';
+import { convertMemoryVault, mergeVaultData, readMemoryVaultChat } from './import-memory';
 import { clearVaultKV, VECTOR_STORE } from './idb';
 import { VAULT_MEMORY_ROLES } from './types';
-import type { VaultArc, VaultCharacter, VaultEvent, VaultItem, VaultLocation, VaultRelation } from './types';
+import type { VaultAnchor, VaultArc, VaultCharacter, VaultEvent, VaultItem, VaultLocation, VaultRelation } from './types';
 
 const HOST_ID = 'bbv-host';
 const TOP_BTN_ID = 'bbv-topbar-button';
@@ -41,13 +46,38 @@ const TABS: Array<[Tab, string]> = [
 let tab: Tab = 'events';
 let editing: { kind: string; key: string } | null = null;
 let statusText = '';
+const EMPTY_ANCHOR_STAT: AnchorStats = { built: 0, total: 0, missing: 0, failed: 0, cards: 0, failures: [] };
 /** 锚点统计来自 IndexedDB，异步刷新后缓存给管理页渲染。 */
-let anchorStat = { built: 0, total: 0, missing: 0, cards: 0 };
+let anchorStat: AnchorStats = { ...EMPTY_ANCHOR_STAT };
 async function refreshAnchorStats(redraw = false): Promise<void> {
   const ctx = getContext();
   const chatId = ctx?.getCurrentChatId?.() ?? '';
-  anchorStat = chatId ? await anchorStats(chatId, ctx?.chat ?? []) : { built: 0, total: 0, missing: 0, cards: 0 };
+  anchorStat = chatId ? await anchorStats(chatId, ctx?.chat ?? []) : { ...EMPTY_ANCHOR_STAT };
   if (redraw && tab === 'manage') renderVaultPanel();
+}
+
+const EMPTY_VECTOR_STAT: VectorStats = {
+  total: 0, cached: 0, missing: 0, byGroup: {}, endpoint: '', model: '', keyMask: '未配置',
+};
+/** 向量覆盖率与「补齐」用的文档清单，异步统计后缓存，避免每 600ms 扫一次 IndexedDB。 */
+let vectorStat: VectorStats = { ...EMPTY_VECTOR_STAT };
+let vectorDocs: VecDoc[] = [];
+/** 上次小白盒导入的提示（楼层估算、事实归并等），管理页展示，不塞进单行状态栏。 */
+let importWarnings: string[] = [];
+async function refreshVectorStats(redraw = false): Promise<void> {
+  try {
+    vectorDocs = await collectVaultVectorDocs();
+    vectorStat = await vectorStats(vectorDocs);
+  } catch (e) {
+    statusText = `向量统计失败：${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (redraw && tab === 'manage') renderVaultPanel();
+}
+
+/** 时间格式只给诊断表看，避免引入额外依赖。 */
+function diagTime(at: number): string {
+  const d = new Date(at);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
 function esc(v: unknown): string {
@@ -143,7 +173,6 @@ function toolsHtml(): string {
     <label>截止到<input type="number" id="v-target" min="1" max="${chatLength()}" value="${Math.max(1, chatLength() - vaultSettings.batch.delayFloors)}" style="width:78px"></label>
     <button data-action="summarize-to" ${running ? 'disabled' : ''}>按截止楼总结</button>
     <button data-action="cancel" ${running ? '' : 'disabled'}>停止</button>
-    <span class="v-meta">游标、导入导出、隐藏、删档在「数据管理」页</span>
   </div>`;
 }
 
@@ -152,15 +181,30 @@ function anchorsHtml(): string {
   const a = vaultSettings.anchors;
   const s = anchorStat;
   const running = vaultAnchorState.running;
+  // 会话内的即时失败 + 库里持久化的失败记录，按楼去重，最近 12 条。
+  const seen = new Set<number>();
+  const failures = [...vaultAnchorState.failures, ...s.failures]
+    .filter(f => { if (seen.has(f.floor)) return false; seen.add(f.floor); return true; })
+    .sort((x, y) => y.at - x.at).slice(0, 12);
   return `<div class="v-section"><h3>L0 逐楼记忆锚点（免费 Qwen3-8B 场景卡）</h3>
-    <div class="v-meta">把每楼原文写成 60～180 字场景卡，用于「提起某个动作/物件/地点」时的细粒度召回。已成功楼层记正文指纹，原文不变就不会重复调用；失败楼层留作缺口，下次只补缺口。默认并发 ${a.concurrency}、单次最多 ${a.maxFloorsPerRun} 楼。</div>
-    <div class="v-row" style="margin-top:9px"><span class="v-meta" id="v-anchor-status">${running ? esc(vaultAnchorState.status) : `已生成 ${s.built}/${s.total} 楼 · 缺漏 ${s.missing} 楼 · ${s.cards} 张场景卡`}</span></div>
+    <div class="v-meta">把每楼原文写成 60～180 字场景卡，用于「提起某个动作/物件/地点」时的细粒度召回。已成功楼层记正文指纹，原文不变就不会重复调用；失败楼层会记下原因并留作缺口，下次点补齐自动重试。</div>
+    <div class="v-row" style="margin-top:9px"><span class="v-meta" id="v-anchor-status">${running ? esc(vaultAnchorState.status) : `已生成 ${s.built}/${s.total} 楼 · 缺漏 ${s.missing} 楼 · 失败 ${s.failed} 楼 · ${s.cards} 张场景卡`}</span></div>
+    ${failures.length ? `<div class="v-meta" style="color:#c0392b">最近失败：#${failures[0].floor} ${esc(failures[0].reason)}</div>` : ''}
     <div class="v-actions">
-      <button class="v-primary" data-action="anchor-generate" ${running || !a.enabled ? 'disabled' : ''}>生成 / 补齐缺漏</button>
+      <button class="v-primary" data-action="anchor-generate" ${running || !a.enabled ? 'disabled' : ''}>生成 / 补齐缺漏（含重试失败楼）</button>
       <button data-action="anchor-stop" ${running ? '' : 'disabled'}>停止</button>
       <button data-action="anchor-refresh">刷新统计</button>
       <button class="v-danger" data-action="anchor-clear" ${running ? 'disabled' : ''}>清空本聊天锚点</button>
     </div>
+    <div class="v-row" style="margin-top:9px">
+      <label>并发数（1-16）<input data-s="anchors.concurrency" type="number" min="1" max="16" value="${a.concurrency}" style="width:70px"></label>
+      <label>单次最多楼数<input data-s="anchors.maxFloorsPerRun" type="number" min="1" value="${a.maxFloorsPerRun}" style="width:78px"></label>
+      <button data-action="save-settings">保存并发/楼数</button>
+    </div>
+    ${failures.length ? `<div class="v-section" style="margin:10px 0 0"><h3>失败原因明细（最近 ${failures.length} 楼）</h3>
+      <table class="v-table"><tr><th>楼层</th><th>时间</th><th>原因</th></tr>
+      ${failures.map(f => `<tr><td>#${f.floor}</td><td>${diagTime(f.at)}</td><td>${esc(f.reason)}</td></tr>`).join('')}</table>
+      <div class="v-meta">常见原因：429 限流（可把并发调低或填多个 Key 轮询）、超时、模型返回非 JSON。修好后再点「补齐缺漏」即可，只重试失败楼。</div></div>` : ''}
     <div class="v-meta" style="margin-top:7px">端点/模型/Key 与「总结后自动补齐」开关在「设置」页；不填 Key 时自动补齐会安静跳过。生成过程中可以继续聊天，已完成的楼层会保留。</div>
   </div>`;
 }
@@ -199,10 +243,38 @@ function manageHtml(): string {
     </div>
     <div class="v-row" style="margin-top:8px"><label><input type="checkbox" id="v-export-anchors" checked> 导出时一并带上逐楼锚点（${anchorStat.cards} 张）</label></div>
     <div class="v-meta">导出包含游标、每张卡的来源楼层、人物、关系、地点、物品、回退批次与可选锚点；导入时可选使用包内游标或当前面板填写的游标。</div>
+    <h3 style="margin-top:14px">从 MemoryVault（小白盒）导入已总结的记忆</h3>
+    <div class="v-meta">可直接读当前聊天里 <code>chat_metadata.extensions.LittleWhiteBox</code> 的存档，或选上游「导出记忆包」的 JSON。事件卡、人物/别名、有向关系、弧光、关键词、逐楼场景卡都会转换；导入前可选「合并」或「替换」。</div>
+    <div class="v-actions" style="margin-top:8px">
+      <button data-action="mv-import-chat">从本聊天的小白盒存档导入</button>
+      <button data-action="mv-import-file">选择上游记忆包 JSON</button>
+      <input type="file" id="v-mv-file" accept="application/json,.json" style="display:none">
+    </div>
+    ${importWarnings.length ? `<div class="v-section" style="margin:10px 0 0"><h3>上次导入提示</h3>
+      ${importWarnings.map(w => `<div class="v-meta">· ${esc(w)}</div>`).join('')}</div>` : ''}
   </div>
-  <div class="v-section"><h3>本地向量缓存</h3>
-    <div class="v-meta">事件卡、逐楼锚点与「原文片段」的向量按正文指纹存在私有 IndexedDB，原文不变不重复请求。开过向量关后本聊天可能积累几千条；清空只会让下次召回重新算一遍，不影响聊天记录、事件卡与锚点。</div>
-    <div class="v-actions" style="margin-top:8px"><button data-action="vector-clear">清空本聊天的向量缓存</button></div>
+  <div class="v-section"><h3>向量运行 / 本地缓存</h3>
+    <div class="v-row"><span class="v-meta" id="v-vector-status">${esc(vectorRuntime.status)}</span></div>
+    <table class="v-table"><tr><th>文档类型</th><th>应有</th><th>已缓存</th><th>缺失</th></tr>
+      ${([['evt', '事件卡'], ['atom', '逐楼锚点'], ['ev', '原文片段']] as const).map(([k, label]) => {
+        const g = vectorStat.byGroup[k] ?? { total: 0, cached: 0, missing: 0 };
+        return `<tr><td>${label}</td><td>${g.total}</td><td>${g.cached}</td><td>${g.missing}</td></tr>`;
+      }).join('')}
+      <tr><td><b>合计</b></td><td><b>${vectorStat.total}</b></td><td><b>${vectorStat.cached}</b></td><td><b>${vectorStat.missing}</b></td></tr>
+    </table>
+    <div class="v-meta" style="margin-top:8px">${esc(vectorSwitchText())}<br>
+      embedding：${esc(vectorStat.endpoint || vectorRuntime.endpoint || '未配置')} · ${esc(vectorStat.model || vectorRuntime.model || '')} · ${esc(vectorStat.keyMask)}<br>
+      本次页面会话：${vectorRuntime.requests} 次请求 / 新算 ${vectorRuntime.embedded} 条 / 缓存命中 ${vectorRuntime.cached} 条 / 失败 ${vectorRuntime.failed} 次${vectorRuntime.lastRunAt ? ` · 上次运行 ${diagTime(vectorRuntime.lastRunAt)}` : ''}
+      ${vectorRuntime.lastError ? `<br><span style="color:#c0392b">最近错误：${esc(vectorRuntime.lastError)}</span>` : ''}
+    </div>
+    <div class="v-actions" style="margin-top:8px">
+      <button class="v-primary" data-action="vector-fill" ${vectorRuntime.running ? 'disabled' : ''}>一键补齐缺失向量</button>
+      <button data-action="vector-stop" ${vectorRuntime.running ? '' : 'disabled'}>停止</button>
+      <button data-action="vector-stats">刷新统计</button>
+      <button data-action="vector-diag-clear">清空诊断</button>
+      <button class="v-danger" data-action="vector-clear" ${vectorRuntime.running ? 'disabled' : ''}>清空本聊天的向量缓存</button>
+    </div>
+    <div class="v-meta" style="margin-top:7px">「应有」= 按当前设置，一轮召回真正会用到的文档（窗口外事件卡 + 逐楼锚点 + 经词法粗排的原文片段）。补齐只算缺失文档，30 条一批，单次最多 ${vaultSettings.recall.vectorMaxDocs} 个文档（设置页可调）；端点与 Key 用召回设置里的 embedding 配置。原文不变不重复请求。清空缓存只是让下次召回重新算一遍，不影响聊天记录、事件卡与锚点。</div>
   </div>
   <div class="v-section"><h3>删档</h3>
     <div class="v-meta">只清空当前聊天的事件卡记忆（chat_metadata 里的本扩展 key），不删聊天记录、不动原版柏宝书数据。建议先导出一份再删档，用来测试重新导入能否还原。</div>
@@ -342,8 +414,9 @@ function settingsHtml(): string {
     <div class="v-grid" style="margin-top:9px">
       <label class="v-field">一次最多总结楼数<input data-s="batch.maxFloors" type="number" value="${s.batch.maxFloors}"></label>
       <label class="v-field">一次最多字数<input data-s="batch.maxChars" type="number" value="${s.batch.maxChars}"></label>
-      <label class="v-field">末尾延迟楼数<input data-s="batch.delayFloors" type="number" value="${s.batch.delayFloors}"></label>
+      <label class="v-field">最近 N 楼不总结<input data-s="batch.delayFloors" type="number" min="0" value="${s.batch.delayFloors}"></label>
     </div>
+    <div class="v-meta" style="margin-top:6px">「最近 N 楼不总结」会把最后 N 楼排除在批量总结之外（工具栏「截止到」默认值也跟着变），L0 锚点自动补齐同样只补到这批截止楼。设为 0 表示总结到最新楼。</div>
     <div class="v-actions"><button data-action="save-settings">保存设置</button><span class="v-meta">设置随 ST 服务器跨设备同步</span></div>
   </div>
   <div class="v-section"><h3>记忆注入</h3>
@@ -371,6 +444,8 @@ function settingsHtml(): string {
       <label class="v-field">Key（可用逗号/分号/换行填多个，自动轮询；留空复用柏宝书设置里的 key）<input data-s="recall.embedding.key" type="password" value="${attr(r.embedding.key)}"></label>
       <label class="v-field">rerank 模型<input data-s="recall.rerank.model" value="${attr(r.rerank.model)}"></label>
       <label class="v-field">词法候选<input data-s="recall.lexicalTopK" type="number" value="${r.lexicalTopK}"></label>
+      <label class="v-field">查询词上限（0=不限）<input data-s="recall.queryTermsMax" type="number" value="${r.queryTermsMax}"></label>
+      <label class="v-field">单次补齐向量上限<input data-s="recall.vectorMaxDocs" type="number" value="${r.vectorMaxDocs}"></label>
       <label class="v-field">向量候选<input data-s="recall.denseTopK" type="number" value="${r.denseTopK}"></label>
       <label class="v-field">向量阈值<input data-s="recall.denseThreshold" type="number" step="0.05" value="${r.denseThreshold}"></label>
       <label class="v-field">精排阈值<input data-s="recall.rerankThreshold" type="number" step="0.05" value="${r.rerankThreshold}"></label>
@@ -408,7 +483,7 @@ function settingsHtml(): string {
       <label class="v-field">L0 模型<input data-s="anchors.api.model" value="${attr(s.anchors.api.model)}"></label>
       <label class="v-field">Key（留空复用召回设置里的 key）<input data-s="anchors.api.key" type="password" value="${attr(s.anchors.api.key)}"></label>
       <label class="v-field">单次超时秒<input data-s="anchors.api.timeoutSec" type="number" value="${s.anchors.api.timeoutSec}"></label>
-      <label class="v-field">并发数（1-8）<input data-s="anchors.concurrency" type="number" value="${s.anchors.concurrency}"></label>
+      <label class="v-field">并发数（1-16）<input data-s="anchors.concurrency" type="number" value="${s.anchors.concurrency}"></label>
       <label class="v-field">单次最多楼数<input data-s="anchors.maxFloorsPerRun" type="number" value="${s.anchors.maxFloorsPerRun}"></label>
       <label class="v-field">锚点词法候选<input data-s="anchors.lexicalTopK" type="number" value="${s.anchors.lexicalTopK}"></label>
       <label class="v-field">锚点最终条数<input data-s="anchors.finalCount" type="number" value="${s.anchors.finalCount}"></label>
@@ -427,7 +502,25 @@ function settingsHtml(): string {
 }
 
 function debugHtml(): string {
-  return `<div class="v-section"><h3>最近一次召回：${esc(vaultRecallDebug.status)}</h3>
+  const alerts = [...vaultRecallDebug.errors, ...vectorRuntime.errors]
+    .sort((a, b) => b.at - a.at).slice(0, 12);
+  return `<div class="v-section"><h3>向量运行状况</h3>
+    <div class="v-meta">${esc(vectorSwitchText())} · ${esc(vectorRuntime.status)}</div>
+    <table class="v-table"><tr><th>项目</th><th>值</th></tr>
+      <tr><td>embedding 端点</td><td>${esc(vectorStat.endpoint || vectorRuntime.endpoint || '未配置')}</td></tr>
+      <tr><td>模型 / Key</td><td>${esc(vectorStat.model || vectorRuntime.model || '')} · ${esc(vectorStat.keyMask)}</td></tr>
+      <tr><td>缓存覆盖</td><td>${vectorStat.cached}/${vectorStat.total} 条（缺 ${vectorStat.missing} 条）</td></tr>
+      <tr><td>本次会话请求</td><td>${vectorRuntime.requests} 次 · 新算 ${vectorRuntime.embedded} 条 · 命中 ${vectorRuntime.cached} 条 · 失败 ${vectorRuntime.failed} 次</td></tr>
+      <tr><td>最近运行 / 错误</td><td>${vectorRuntime.lastRunAt ? diagTime(vectorRuntime.lastRunAt) : '未运行'} ${vectorRuntime.lastError ? `· <span style="color:#c0392b">${esc(vectorRuntime.lastError)}</span>` : ''}</td></tr>
+    </table>
+    <div class="v-meta">一键补齐与清空缓存在「数据管理」页；打开向量关后，查询向量每轮一次，文档向量只在正文指纹变化时补算。</div>
+  </div>
+  <div class="v-section"><h3>运行告警（${alerts.length}）</h3>
+    <table class="v-table"><tr><th>时间</th><th>关卡</th><th>原因</th></tr>
+      ${alerts.map(e => `<tr><td>${diagTime(e.at)}</td><td>${esc(e.scope)}</td><td>${esc(e.message)}</td></tr>`).join('')}</table>
+    ${alerts.length ? '' : '<div class="v-meta">本轮没有降级或失败记录。外部关卡（查询向量 / 文档向量 / 精排）若失败，原因会记在这里而不是只进 console。</div>'}
+  </div>
+  <div class="v-section"><h3>最近一次召回：${esc(vaultRecallDebug.status)}</h3>
     <table class="v-table"><tr><th>关卡</th><th>进入</th><th>通过</th><th>备注</th></tr>
     ${vaultRecallDebug.gates.map(g => `<tr><td>${esc(g.name)}</td><td>${g.input}</td><td>${g.output}</td><td>${esc(g.note ?? '')}</td></tr>`).join('')}</table>
     ${vaultRecallDebug.gates.length ? '' : '<div class="v-empty">还没有跑过召回。生成新回复前会自动执行。</div>'}
@@ -457,8 +550,8 @@ function bodyHtml(): string {
 
 /**
  * 重绘整个面板（数据非响应式触发时手动调用）。
- * 整体重建 DOM 会让 .v-body 的 scrollTop 归零——这正是「保存设置后页面滚回顶部」的原因。
- * 因此重绘前记下当前标签与滚动位置，同一标签重绘后原样恢复。
+ * 整体重建 DOM 会让 .v-body 的 scrollTop 与 .v-tabs 的 scrollLeft 归零——前者是「保存设置后
+ * 页面滚回顶部」，后者是「点了靠后的标签后标签栏又滑回最前」。两种滚动位置都在重绘后原样恢复。
  */
 export function renderVaultPanel(): void {
   const root = shadow();
@@ -466,6 +559,7 @@ export function renderVaultPanel(): void {
   const oldBody = q<HTMLElement>(root, '.v-body');
   const oldTab = oldBody?.dataset.tab ?? '';
   const oldScroll = oldBody?.scrollTop ?? 0;
+  const oldTabsScroll = q<HTMLElement>(root, '.v-tabs')?.scrollLeft ?? 0;
   root.innerHTML = `<style>${CSS}</style><div class="v-wrap" data-action="backdrop">
     <div class="v-panel" data-panel>
       ${headHtml()}${toolsHtml()}
@@ -477,6 +571,10 @@ export function renderVaultPanel(): void {
     const body = q<HTMLElement>(root, '.v-body');
     if (body) body.scrollTop = oldScroll;
   }
+  const tabs = q<HTMLElement>(root, '.v-tabs');
+  if (tabs) tabs.scrollLeft = oldTabsScroll;
+  // 字体/样式晚一帧才稳定时再校一次，避免内容宽度变化把 scrollLeft 顶回去。
+  if (oldTabsScroll > 0) requestAnimationFrame(() => { const t = q<HTMLElement>(root, '.v-tabs'); if (t) t.scrollLeft = oldTabsScroll; });
   bindPanelEvents(root);
 }
 
@@ -591,6 +689,32 @@ function saveEntry(root: ShadowRoot, action: string, key: string, kind?: string)
   renderVaultPanel();
 }
 
+/** 小白盒导入落盘：转换 → 合并/替换 → 锚点导入 → 刷新注入/隐藏/统计。 */
+async function applyMemoryVaultImport(raw: unknown, merge: boolean): Promise<void> {
+  const offset = merge
+    ? vaultData.events.reduce((m, e) => Math.max(m, Number(/^evt-(\d+)$/.exec(e.id)?.[1] ?? 0)), 0)
+    : 0;
+  const conv = convertMemoryVault(raw, chatLength(), offset);
+  if (!conv.ok || !conv.data) { statusText = `小白盒导入失败：${conv.error}`; return; }
+  importWarnings = conv.warnings;
+  applyPackage(merge ? mergeVaultData(vaultData, conv.data) : conv.data);
+  if (conv.anchors?.length) {
+    const chatId = getContext()?.getCurrentChatId?.() ?? '';
+    const byFloor = new Map<number, VaultAnchor[]>();
+    if (merge) for (const a of await exportAnchors(chatId)) byFloor.set(a.floor, [...(byFloor.get(a.floor) ?? []), a]);
+    // 同楼层用上游卡覆盖，避免合并出重复场景卡。
+    for (const floor of new Set(conv.anchors.map(a => a.floor))) byFloor.delete(floor);
+    await importAnchors(chatId, [...byFloor.values()].flat().concat(conv.anchors));
+  }
+  invalidateVaultRecallCache();
+  refreshVaultInjection();
+  void syncVaultHidden();
+  await refreshAnchorStats();
+  await refreshVectorStats();
+  const s = conv.stats!;
+  statusText = `已${merge ? '合并' : '替换'}导入小白盒记忆：${s.events} 事件 / ${s.characters} 人物 / ${s.relations} 关系 / ${s.arcs} 弧光 / ${s.keywords} 标签 / ${s.anchors} 锚点，游标到第 ${s.cursor} 楼（${conv.warnings.length} 条提示见本页）`;
+}
+
 function bindPanelEvents(root: ShadowRoot): void {
   const panel = q(root, '[data-panel]');
   panel?.addEventListener('click', async ev => {
@@ -624,13 +748,51 @@ function bindPanelEvents(root: ShadowRoot): void {
         statusText = '已清空本聊天的逐楼锚点'; renderVaultPanel();
         break;
       }
+      case 'vector-stats': {
+        await refreshVectorStats();
+        statusText = `向量统计：${vectorStat.cached}/${vectorStat.total} 条已缓存，缺 ${vectorStat.missing} 条`; renderVaultPanel();
+        break;
+      }
+      case 'vector-diag-clear': {
+        clearVectorDiagnostics();
+        vaultRecallDebug.errors.splice(0);
+        statusText = '已清空向量与召回的运行告警'; renderVaultPanel();
+        break;
+      }
+      case 'vector-fill': {
+        await refreshVectorStats();
+        if (!vectorStat.missing) { statusText = '向量已完整，无需补齐'; renderVaultPanel(); break; }
+        statusText = `开始补齐向量：共缺 ${vectorStat.missing} 条（上限 ${vaultSettings.recall.vectorMaxDocs}）…`;
+        renderVaultPanel();
+        const r = await generateVaultVectors(vectorDocs, {
+          maxDocs: vaultSettings.recall.vectorMaxDocs,
+          onProgress: (done, total) => { statusText = `向量补齐 ${done}/${total}`; },
+        });
+        statusText = r.ok
+          ? (r.cancelled ? `已停止：补齐 ${r.done} 条` : `补齐完成：新增 ${r.done} 条向量${vectorRuntime.lastError ? `（${vectorRuntime.lastError}）` : ''}`)
+          : `向量补齐失败：${r.error}`;
+        invalidateVaultRecallCache();
+        await refreshVectorStats(true);
+        break;
+      }
+      case 'vector-stop': cancelVaultVectors(); statusText = '已请求停止向量补齐'; renderVaultPanel(); break;
       case 'vector-clear': {
         const chatId = getContext()?.getCurrentChatId?.() ?? '';
         const n = await clearVaultKV(VECTOR_STORE, `${chatId}|`);
         invalidateVaultRecallCache();
+        await refreshVectorStats();
         statusText = `已清空本聊天的 ${n} 条向量缓存（下次召回按指纹重新补算）`; renderVaultPanel();
         break;
       }
+      case 'mv-import-chat': {
+        const raw = readMemoryVaultChat(getContext()?.chatMetadata);
+        if (!raw) { statusText = '当前聊天里没有找到小白盒（LittleWhiteBox）的记忆存档'; renderVaultPanel(); break; }
+        const merge = window.confirm('与当前 Vault 记忆合并？\n确定 = 合并（保留现有事件卡与人物）；取消 = 替换（清空当前 Vault 记忆）。');
+        await applyMemoryVaultImport(raw, merge);
+        renderVaultPanel();
+        break;
+      }
+      case 'mv-import-file': q<HTMLInputElement>(root, '#v-mv-file')?.click(); break;
       case 'summarize': case 'summarize-to': {
         statusText = '开始总结…'; renderVaultPanel();
         const targetFloor = action === 'summarize-to' ? num(q<HTMLInputElement>(root, '#v-target')?.value) : undefined;
@@ -744,6 +906,18 @@ function bindPanelEvents(root: ShadowRoot): void {
         saveEntry(root, action, key, kind); break;
       case 'save-settings': saveSettingsFrom(root); break;
     }
+  });
+  q<HTMLInputElement>(root, '#v-mv-file')?.addEventListener('change', async ev => {
+    const file = (ev.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    try {
+      const raw = JSON.parse(await file.text());
+      const merge = window.confirm('与当前 Vault 记忆合并？\n确定 = 合并（保留现有事件卡与人物）；取消 = 替换（清空当前 Vault 记忆）。');
+      await applyMemoryVaultImport(raw, merge);
+    } catch (e) {
+      statusText = `小白盒导入失败：${e instanceof Error ? e.message : String(e)}`;
+    }
+    renderVaultPanel();
   });
   q<HTMLInputElement>(root, '#v-file')?.addEventListener('change', async ev => {
     const file = (ev.target as HTMLInputElement).files?.[0];
@@ -865,10 +1039,12 @@ export function bindVaultUI(): void {
       // 切聊天后按新聊天的 cursor 重算隐藏边界（稍延迟，等 ST 完成聊天渲染）。
       setTimeout(() => void syncVaultHidden(), 300);
       void refreshAnchorStats();
+      void refreshVectorStats();
     });
   }
   void syncVaultHidden(); // 启动后把旧存档里「已总结但还露在外面」的原文收起来
   void refreshAnchorStats();
+  void refreshVectorStats();
   // 数据/引擎状态变化时重绘；面板未打开则跳过，避免无谓 DOM 操作。
   let rev = vaultMeta.rev;
   let lastState = '';
@@ -886,12 +1062,16 @@ export function bindVaultUI(): void {
     if (anchorLabel) {
       const t = vaultAnchorState.running
         ? `${vaultAnchorState.status}（${vaultAnchorState.done + vaultAnchorState.failed}/${vaultAnchorState.total}）`
-        : `已生成 ${anchorStat.built}/${anchorStat.total} 楼 · 缺漏 ${anchorStat.missing} 楼 · ${anchorStat.cards} 张场景卡`;
+        : `已生成 ${anchorStat.built}/${anchorStat.total} 楼 · 缺漏 ${anchorStat.missing} 楼 · 失败 ${anchorStat.failed} 楼 · ${anchorStat.cards} 张场景卡`;
       if (anchorLabel.textContent !== t) anchorLabel.textContent = t;
     }
+    // 向量补齐可能跑几十批，只更新状态行，不整页重绘（会冲掉输入框与勾选框）。
+    const vectorLabel = q<HTMLElement>(root, '#v-vector-status');
+    if (vectorLabel && vectorLabel.textContent !== vectorRuntime.status) vectorLabel.textContent = vectorRuntime.status;
     if (anchorLastRun !== vaultAnchorState.lastRunAt) {
       anchorLastRun = vaultAnchorState.lastRunAt;
       void refreshAnchorStats(tab === 'manage');
+      void refreshVectorStats();
     }
     // 正在编辑表单、或停在设置/数据管理页时不整页重绘：会冲掉未提交的控件值。
     if (root.querySelector('[data-f]') || tab === 'settings' || tab === 'manage') {

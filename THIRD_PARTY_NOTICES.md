@@ -23,6 +23,12 @@ v2.3.0 的召回增强另外引用/改写了以下 Apache-2.0 材料：
 | `vector/retrieval/entity-matcher.js` / `entity-lexicon.js` | `src/vault/lexical.ts` | 别名归一与可信实体表思路，索引仍是本项目自有 BM25 |
 | `vector/llm/siliconflow.js` 的多 Key 轮询口径 | `src/vault/keys.ts`，`settings.ts` / `anchors.ts` | 分隔符与轮换语义，状态收敛到一处 |
 
+v2.4.0 的「从 MemoryVault 导入」只做**数据格式兼容**：`src/vault/import-memory.ts` 读取
+`chat_metadata.extensions.LittleWhiteBox.storySummary` / `stateAtoms`，以及上游
+`LittleWhiteBoxStorySummaryMemory` v1 导出包（`data/summary-import.js` 定义的字段名），
+转换为本项目自有数据模型；未复制上游实现代码。上游 `L0 StateAtom` 的
+`scene/edges/where` 提示词规则沿用上文 `anchors.ts` 的署名。
+
 上游许可：Apache License, Version 2.0，Copyright 2025 biex。
 其 NOTICE 记载该作品包含源自 [LittleWhiteBox](https://github.com/RT15548/LittleWhiteBox) 的软件，
 同样按 Apache-2.0 授权。Apache-2.0 全文见 <http://www.apache.org/licenses/LICENSE-2.0>。

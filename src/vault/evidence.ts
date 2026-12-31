@@ -10,6 +10,7 @@
 import type { STMessage } from '@/st/context';
 import { cleanForSummary } from './slice';
 import { bm25Scores } from './lexical';
+import { VAULT_HIDDEN_FLAG } from './hide';
 
 export interface EvidenceChunk {
   id: string;
@@ -43,7 +44,10 @@ export function buildEvidenceChunks(chat: STMessage[], windowFrom: number, chunk
   const out: EvidenceChunk[] = [];
   for (let floor = 1; floor < windowFrom; floor++) {
     const m = chat[floor - 1];
-    if (!m || m.is_system || m.extra?.bbs_omit) continue;
+    if (!m || m.extra?.bbs_omit) continue;
+    // 自动隐藏走 ST 原生 /hide，会把消息置成 is_system=true，但正文仍完整留在 chat 里。
+    // 这些楼恰恰是「已总结的旧原文」，必须继续参与证据召回；只排除真正的原生系统楼。
+    if (m.is_system && !m.extra?.[VAULT_HIDDEN_FLAG]) continue;
     const body = cleanForSummary(m.mes ?? '');
     if (!body.trim()) continue;
     const speaker = m.name || (m.is_user ? '我' : '角色');

@@ -34,7 +34,13 @@ export interface AnchorFloorRecord {
   hash: string;
   anchors: VaultAnchor[];
   at: number;
+  /** 失败楼留一条带原因的记录，下次补齐自动重试；导入的卡不会被反复重算 */
+  status?: 'ok' | 'fail' | 'imported';
+  error?: string;
+  attempts?: number;
 }
+
+export interface AnchorFailure { floor: number; reason: string; at: number }
 
 export const vaultAnchorState = reactive({
   running: false,
@@ -42,8 +48,17 @@ export const vaultAnchorState = reactive({
   done: 0,
   total: 0,
   failed: 0,
+  /** 最近失败明细（楼层 + 具体原因），面板可直接看到「为什么静默失败」 */
+  failures: [] as AnchorFailure[],
+  lastError: '',
   lastRunAt: 0,
 });
+
+/** 失败原因统一成可读短文本：HTTP 状态/响应片段、超时、JSON 解析失败都会带进来。 */
+export function anchorFailureReason(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  return (msg || '未知错误').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
 
 let controller: AbortController | null = null;
 let busy = false;
@@ -210,7 +225,8 @@ export function planAnchorGeneration(
     const round = buildAnchorRound(chat, floor, opts.name1 ?? '', opts.name2 ?? '');
     if (!round) continue;
     const rec = records.get(floor);
-    if (rec && rec.hash === anchorHash(round)) continue;
+    // 成功且正文未变、或从记忆包导入的楼都跳过；失败记录保留 hash 但必须重试。
+    if (rec && rec.status !== 'fail' && (rec.status === 'imported' || rec.hash === anchorHash(round))) continue;
     out.push(floor);
     if (out.length >= max) break;
   }
@@ -355,16 +371,34 @@ export async function importAnchors(chatId: string, anchors: VaultAnchor[]): Pro
     byFloor.set(a.floor, [...(byFloor.get(a.floor) ?? []), a]);
   }
   for (const [floor, list] of byFloor) {
-    await saveAnchorRecord({ chatId, floor, hash: 'imported', anchors: list, at: Date.now() });
+    await saveAnchorRecord({ chatId, floor, hash: 'imported', anchors: list, at: Date.now(), status: 'imported' });
   }
   return byFloor.size;
 }
 
-export async function anchorStats(chatId: string, chat: STMessage[]): Promise<{ built: number; total: number; missing: number; cards: number }> {
+export interface AnchorStats {
+  built: number;
+  total: number;
+  missing: number;
+  failed: number;
+  cards: number;
+  /** 失败楼的具体原因，从库里读出来给管理页展示 */
+  failures: AnchorFailure[];
+}
+
+export async function anchorStats(chatId: string, chat: STMessage[]): Promise<AnchorStats> {
   const recs = await loadAnchorRecords(chatId);
   const gen = planAnchorGeneration(chat, recs, { maxFloors: Number.MAX_SAFE_INTEGER, name1: '', name2: '' });
-  const total = gen.length + [...recs.keys()].filter(f => f <= chat.length).length;
-  return { built: total - gen.length, total, missing: gen.length, cards: [...recs.values()].reduce((n, r) => n + r.anchors.length, 0) };
+  const inRange = [...recs.values()].filter(r => r.floor <= chat.length);
+  const built = inRange.filter(r => r.status !== 'fail').length;
+  const failures: AnchorFailure[] = inRange
+    .filter(r => r.status === 'fail')
+    .sort((a, b) => a.floor - b.floor)
+    .map(r => ({ floor: r.floor, reason: r.error || '未记录原因', at: r.at }));
+  return {
+    built, total: gen.length + built, missing: gen.length, failed: failures.length,
+    cards: inRange.reduce((n, r) => n + r.anchors.length, 0), failures,
+  };
 }
 
 /* ============ 运行时：免费 L0 端点 ============ */
@@ -412,6 +446,7 @@ export interface AnchorRunResult {
   ok: boolean;
   done: number;
   failed: number;
+  failures: AnchorFailure[];
   cancelled?: boolean;
   error?: string;
 }
@@ -424,28 +459,39 @@ export function cancelVaultAnchors(): void { controller?.abort(); }
  * 逐楼一次 Chat Completions 是 L0 的固有代价，所以只由手动按钮或「总结后自动补齐」触发。
  */
 export async function generateVaultAnchors(opts: AnchorRunOptions = {}): Promise<AnchorRunResult> {
-  if (busy) return { ok: false, done: 0, failed: 0, error: '已有锚点任务在运行' };
+  if (busy) return { ok: false, done: 0, failed: 0, failures: [], error: '已有锚点任务在运行' };
   const ctx = getContext();
   const chat = ctx?.chat ?? [];
   const chatId = ctx?.getCurrentChatId?.() ?? '';
   const name1 = ctx?.name1 ?? '';
   const name2 = ctx?.name2 ?? '';
-  if (!chatId || !chat.length) return { ok: false, done: 0, failed: 0, error: '尚未进入聊天' };
+  if (!chatId || !chat.length) return { ok: false, done: 0, failed: 0, failures: [], error: '尚未进入聊天' };
   const cfg = vaultSettings.anchors;
-  if (!cfg.enabled) return { ok: false, done: 0, failed: 0, error: 'L0 锚点未启用' };
+  if (!cfg.enabled) return { ok: false, done: 0, failed: 0, failures: [], error: 'L0 锚点未启用' };
   const records = await loadAnchorRecords(chatId);
   const floors = planAnchorGeneration(chat, records, {
     from: opts.from, to: opts.to, maxFloors: cfg.maxFloorsPerRun, name1, name2,
   });
   if (!floors.length) {
     vaultAnchorState.status = '锚点已完整，无需补齐';
-    return { ok: true, done: 0, failed: 0 };
+    return { ok: true, done: 0, failed: 0, failures: [] };
   }
   busy = true;
   controller = new AbortController();
   const signal = controller.signal;
-  Object.assign(vaultAnchorState, { running: true, status: '正在提取逐楼场景卡…', done: 0, total: floors.length, failed: 0 });
+  Object.assign(vaultAnchorState, {
+    running: true, status: '正在提取逐楼场景卡…', done: 0, total: floors.length,
+    failed: 0, failures: [], lastError: '',
+  });
   let done = 0, failed = 0, cursor = 0;
+  const failures: AnchorFailure[] = [];
+  const noteFailure = (floor: number, reason: string, at: number) => {
+    const item = { floor, reason, at };
+    failures.push(item);
+    vaultAnchorState.failures.unshift(item);
+    if (vaultAnchorState.failures.length > 30) vaultAnchorState.failures.length = 30;
+    vaultAnchorState.lastError = `#${floor}：${reason}`;
+  };
   const aborted = () => signal.aborted || (getContext()?.getCurrentChatId?.() ?? '') !== chatId;
   const worker = async (): Promise<void> => {
     while (!aborted()) {
@@ -460,7 +506,7 @@ export async function generateVaultAnchors(opts: AnchorRunOptions = {}): Promise
         try {
           const raw = await callAnchorLLM(buildAnchorMessages(round), signal);
           const anchors = parseAnchorResponse(raw, floor);
-          await saveAnchorRecord({ chatId, floor, hash: anchorHash(round), anchors, at: Date.now() });
+          await saveAnchorRecord({ chatId, floor, hash: anchorHash(round), anchors, at: Date.now(), status: 'ok' });
           lastErr = null;
           done++; break;
         } catch (e) {
@@ -471,21 +517,35 @@ export async function generateVaultAnchors(opts: AnchorRunOptions = {}): Promise
           }
         }
       }
-      if (lastErr && !aborted()) failed++;
+      if (lastErr && !aborted()) {
+        failed++;
+        const reason = anchorFailureReason(lastErr);
+        noteFailure(floor, reason, Date.now());
+        // 失败楼留一条带原因的记录，下次补齐会自动重试；已有成功/导入卡时不覆盖它。
+        const old = records.get(floor);
+        if (!old || old.status === 'fail') {
+          await saveAnchorRecord({
+            chatId, floor, hash: anchorHash(round), anchors: [], at: Date.now(),
+            status: 'fail', error: reason, attempts: L0_MAX_ATTEMPTS,
+          });
+        }
+      }
       vaultAnchorState.done = done;
       vaultAnchorState.failed = failed;
       vaultAnchorState.status = `逐楼锚点 ${done + failed}/${floors.length}（失败 ${failed}）`;
       opts.onProgress?.(done + failed, floors.length);
-      if (lastErr) console.warn(`[事件卡] 第 ${floor} 楼锚点提取失败`, lastErr);
+      if (lastErr) console.warn(`[事件卡] 第 ${floor} 楼锚点提取失败：${anchorFailureReason(lastErr)}`);
     }
   };
   try {
-    await Promise.all(Array.from({ length: Math.max(1, Math.min(8, Math.floor(cfg.concurrency))) }, worker));
-    vaultAnchorState.status = aborted() ? '锚点任务已停止，缺口可下次补齐' : `锚点完成：新增 ${done} 楼、失败 ${failed} 楼`;
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(16, Math.floor(cfg.concurrency))) }, worker));
+    vaultAnchorState.status = aborted()
+      ? '锚点任务已停止，缺口可下次补齐'
+      : `锚点完成：新增 ${done} 楼、失败 ${failed} 楼${failed ? '（原因见下方明细）' : ''}`;
     vaultAnchorState.lastRunAt = Date.now();
-    return { ok: !aborted(), done, failed, cancelled: aborted() };
+    return { ok: !aborted(), done, failed, failures, cancelled: aborted() };
   } catch (e) {
-    return { ok: false, done, failed, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, done, failed, failures, error: e instanceof Error ? e.message : String(e) };
   } finally {
     busy = false; controller = null;
     vaultAnchorState.running = false;

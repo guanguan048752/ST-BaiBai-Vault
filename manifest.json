@@ -3,10 +3,10 @@
   "loading_order": 100,
   "requires": [],
   "optional": [],
-  "js": "dist/index.js?ver=2.3.0",
+  "js": "dist/index.js?ver=2.4.0",
   "generate_interceptor": "bbsVault_generateInterceptor",
   "author": "底层工具来自 baibai-git/ST-BaiBai-Book；总结思路来自 SillyTavern-MemoryVault",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "homePage": "https://github.com/guanguan048752/ST-BaiBai-Vault",
   "auto_update": false,
   "minimum_client_version": "1.12.13"
